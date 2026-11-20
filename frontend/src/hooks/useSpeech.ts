@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
 import { useAppStore } from '../lib/store';
 import { VadGate } from '../lib/vad';
+import { getWakeTap, logHeard, stripWakePrefix, wakeHasTail } from '../lib/wakeTap';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
 
@@ -18,6 +19,59 @@ export interface StartRecordingOptions {
   /// Invoked when ``autoStop`` triggers but no speech is captured
   /// (silence timeout after wake), so the UI can reset cleanly.
   onAutoCancel?: () => void;
+  /// Wake-triggered recordings: record from the wake mic's ring buffer
+  /// starting at this time (epoch ms; the start of the wake chunk), so the
+  /// command isn't clipped while the wake word is being confirmed.  The
+  /// wake word itself is then cut from the transcript.
+  preRollSince?: number;
+  /// What the wake detector heard ("jarvis, enciende la luz").  When it
+  /// already has a command after the wake word, a recording that hears
+  /// nothing more is still transcribed instead of discarded.
+  wakeText?: string;
+}
+
+/// One recording in progress, whatever the source.
+interface Capture {
+  stream: MediaStream;
+  /// The stream is the wake mic's; never stop its tracks.
+  shared: boolean;
+  filename: string;
+  /// Transcript post-processing (wake-word strip for pre-rolled audio).
+  clean: (text: string) => string;
+  finish(): Promise<Blob>;
+  discard(): void;
+}
+
+function mediaRecorderCapture(stream: MediaStream): Capture {
+  const recorder = new MediaRecorder(stream);
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data.size > 0) chunks.push(e.data);
+  };
+  recorder.start();
+  return {
+    stream,
+    shared: false,
+    filename: 'recording.webm',
+    clean: (t) => t,
+    finish: () => new Promise<Blob>((resolve) => {
+      const done = () => resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
+      if (recorder.state === 'recording') {
+        recorder.onstop = done;
+        recorder.stop();
+      } else {
+        done();
+      }
+    }),
+    discard: () => {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      if (recorder.state === 'recording') {
+        try { recorder.stop(); } catch {}
+      }
+      chunks.length = 0;
+    },
+  };
 }
 
 // Hands-free recordings stop via VadGate (lib/vad.ts): thresholds relative
@@ -70,9 +124,7 @@ export function useSpeech() {
   const [state, setState] = useState<SpeechState>('idle');
   const [error, setError] = useState<string | null>(null);
   const [available, setAvailable] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const streamRef = useRef<MediaStream | null>(null);
+  const captureRef = useRef<Capture | null>(null);
   const vadCleanupRef = useRef<(() => void) | null>(null);
   const meterCleanupRef = useRef<(() => void) | null>(null);
 
@@ -95,83 +147,70 @@ export function useSpeech() {
       .catch(() => setAvailable(false));
   }, []);
 
+  const releaseCapture = useCallback((capture: Capture) => {
+    if (!capture.shared) capture.stream.getTracks().forEach((track) => track.stop());
+    if (captureRef.current === capture) captureRef.current = null;
+  }, []);
+
   /// Stop capture and throw the audio away — no transcription.  Used when
   /// a wake-triggered recording heard no speech (music, a false wake):
   /// Whisper would otherwise turn the song or the silence into a command.
   const discardRecording = useCallback(() => {
-    const recorder = mediaRecorderRef.current;
+    const capture = captureRef.current;
     stopMeter();
-    if (recorder) {
-      recorder.ondataavailable = null;
-      recorder.onstop = null;
-      if (recorder.state === 'recording') {
-        try { recorder.stop(); } catch {}
-      }
+    if (capture) {
+      capture.discard();
+      releaseCapture(capture);
     }
-    streamRef.current?.getTracks().forEach((track) => track.stop());
-    streamRef.current = null;
-    mediaRecorderRef.current = null;
-    chunksRef.current = [];
     setState('idle');
-  }, [stopMeter]);
+  }, [stopMeter, releaseCapture]);
 
   const finalizeRecording = useCallback(async (): Promise<string> => {
-    const recorder = mediaRecorderRef.current;
-    if (!recorder) throw new Error('Not recording');
+    const capture = captureRef.current;
+    if (!capture) throw new Error('Not recording');
 
-    return new Promise((resolve, reject) => {
-      recorder.onstop = async () => {
-        stopMeter();
-        setState('transcribing');
+    const blob = await capture.finish();
+    stopMeter();
+    setState('transcribing');
+    releaseCapture(capture);
 
-        // Stop all audio tracks
-        streamRef.current?.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
-
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        chunksRef.current = [];
-
-        const transcribeStart = Date.now();
-        console.log('[useSpeech] transcribe start', {
-          blobBytes: blob.size,
-          mimeType: blob.type,
-        });
-
-        try {
-          // Force the configured language so Whisper doesn't mis-detect and
-          // return the wrong-language transcript; 'auto' keeps detection on.
-          const lang = useAppStore.getState().settings.language;
-          const result = await transcribeAudio(
-            blob,
-            undefined,
-            lang === 'auto' ? undefined : lang,
-          );
-          console.log('[useSpeech] transcribe done', {
-            ms: Date.now() - transcribeStart,
-            text: result.text,
-          });
-          setState('idle');
-          resolve(result.text);
-        } catch (err) {
-          console.warn('[useSpeech] transcribe failed', {
-            ms: Date.now() - transcribeStart,
-            err,
-          });
-          setState('idle');
-          const msg = err instanceof Error ? err.message : 'Transcription failed';
-          setError(msg);
-          reject(err);
-        }
-      };
-
-      if (recorder.state === 'recording') {
-        recorder.stop();
-      } else {
-        // Already stopped — fire onstop manually
-        recorder.onstop?.(new Event('stop'));
-      }
+    const transcribeStart = Date.now();
+    logHeard('cmd-send', { bytes: blob.size, type: blob.type || '-', shared: capture.shared });
+    console.log('[useSpeech] transcribe start', {
+      blobBytes: blob.size,
+      mimeType: blob.type,
+      shared: capture.shared,
     });
-  }, [stopMeter]);
+
+    try {
+      // Force the configured language so Whisper doesn't mis-detect and
+      // return the wrong-language transcript; 'auto' keeps detection on.
+      const lang = useAppStore.getState().settings.language;
+      const result = await transcribeAudio(
+        blob,
+        capture.filename,
+        lang === 'auto' ? undefined : lang,
+      );
+      const text = capture.clean(result.text || '');
+      console.log('[useSpeech] transcribe done', {
+        ms: Date.now() - transcribeStart,
+        raw: result.text,
+        text,
+      });
+      setState('idle');
+      return text;
+    } catch (err) {
+      console.warn('[useSpeech] transcribe failed', {
+        ms: Date.now() - transcribeStart,
+        err,
+      });
+      setState('idle');
+      logHeard('cmd-fail', { err: String(err).slice(0, 80) });
+      const msg = err instanceof Error ? err.message : 'Transcription failed';
+      setError(msg);
+      throw err;
+    }
+  }, [stopMeter, releaseCapture]);
 
   const startRecording = useCallback(async (options: StartRecordingOptions = {}): Promise<void> => {
     setError(null);
@@ -182,18 +221,41 @@ export function useSpeech() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-
-      const recorder = new MediaRecorder(stream);
-      chunksRef.current = [];
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
-      };
-
-      recorder.start();
-      mediaRecorderRef.current = recorder;
+      // Hands-free commands record from the wake mic, which is already
+      // open and buffering, instead of opening a second mic (see
+      // lib/wakeTap.ts for why that clipped the start of every command).
+      // A tap that hasn't received audio lately is dead (suspended
+      // AudioContext, stopped track): fall back to a mic of our own.
+      const candidate = options.autoStop ? getWakeTap() : null;
+      const tapSilentMs = candidate ? candidate.silentForMs() : -1;
+      const tap = candidate && tapSilentMs < 1000 ? candidate : null;
+      if (options.autoStop) {
+        logHeard('cmd-start', {
+          source: tap ? 'tap' : 'mic',
+          tap: candidate ? 'yes' : 'no',
+          tapSilentMs: Number.isFinite(tapSilentMs) ? tapSilentMs : 'never',
+          tapCtx: candidate ? candidate.ctxState : '-',
+          preRollMs: options.preRollSince ? Date.now() - options.preRollSince : 0,
+        }, options.wakeText || '');
+      }
+      const preRolled = !!tap && options.preRollSince !== undefined;
+      let capture: Capture;
+      if (tap) {
+        const tapCapture = tap.capture(options.preRollSince);
+        capture = {
+          stream: tap.stream,
+          shared: true,
+          filename: 'command.wav',
+          clean: preRolled ? stripWakePrefix : (t) => t,
+          finish: async () => tapCapture.finish(),
+          discard: () => tapCapture.discard(),
+        };
+      } else {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        capture = mediaRecorderCapture(stream);
+      }
+      const stream = capture.stream;
+      captureRef.current = capture;
       setState('recording');
       stopMeter();
       meterCleanupRef.current = startMicMeter(stream);
@@ -216,14 +278,32 @@ export function useSpeech() {
         const analyser = audioCtx.createAnalyser();
         analyser.fftSize = 1024;
         source.connect(analyser);
-        const buffer = new Uint8Array(analyser.fftSize);
+        // Float, not byte samples: the 8-bit read is ±1 step (0.008) for a
+        // quiet voice, so on the wake mic (no auto gain, voice ≈ 0.01-0.03)
+        // the floor and the speech read the same and speech never started.
+        const buffer = new Float32Array(analyser.fftSize);
 
+        // The command was already said with the wake word: whatever the
+        // mic hears next, the pre-roll has it, so don't wait the full
+        // no-speech timeout and don't throw the audio away on "cancel".
+        const commandInPreRoll = preRolled && wakeHasTail(options.wakeText || '');
         const recordingStart = Date.now();
-        const gate = new VadGate();
+        // The wake mic runs without auto gain (it would pump music), so a
+        // normal voice reads 3-5× lower than on a mic of our own; the
+        // floor-relative thresholds still keep music and room noise out.
+        const gate = new VadGate({
+          // Measured on the wake mic (heard.log, 2026-11-19): room floor
+          // ≈ 0.0006, a spoken command peaks at only 0.008-0.011.  Same
+          // levels as felbot's raw mic: 0.004 minimum, ≥ 4× the floor.
+          ...(tap ? { speechRms: 0.004, silenceRms: 0.002, speechOverFloor: 4, silenceOverFloor: 2.5, speechOnsetTicks: 2 } : {}),
+          ...(commandInPreRoll ? { noSpeechTimeoutMs: 2500 } : {}),
+        });
         let stopped = false;
         let tickCount = 0;
-
         console.log('[useSpeech] autoStop VAD armed', {
+          source: tap ? 'wake-tap' : 'own-mic',
+          preRollMs: preRolled ? Date.now() - (options.preRollSince as number) : 0,
+          commandInPreRoll,
           ctxState: audioCtx.state,
           sampleRate: audioCtx.sampleRate,
           tracks: stream.getAudioTracks().map((t) => ({
@@ -246,7 +326,16 @@ export function useSpeech() {
             floor: Number(gate.floor.toFixed(4)),
           });
           cleanup();
-          if (cancelled) {
+          logHeard('cmd-stop', {
+            cancelled,
+            elapsedMs: Date.now() - recordingStart,
+            speech: gate.speechStarted,
+            maxRms: gate.maxRms.toFixed(4),
+            floor: gate.floor.toFixed(4),
+            speechT: gate.speechThreshold.toFixed(4),
+            ctx: audioCtx.state,
+          });
+          if (cancelled && !commandInPreRoll) {
             discardRecording();
             options.onAutoCancel?.();
             return;
@@ -266,11 +355,10 @@ export function useSpeech() {
 
         const tick = window.setInterval(() => {
           if (stopped) return;
-          analyser.getByteTimeDomainData(buffer);
+          analyser.getFloatTimeDomainData(buffer);
           let sumSquares = 0;
           for (let i = 0; i < buffer.length; i++) {
-            const sample = (buffer[i] - 128) / 128;
-            sumSquares += sample * sample;
+            sumSquares += buffer[i] * buffer[i];
           }
           const rms = Math.sqrt(sumSquares / buffer.length);
           const elapsed = Date.now() - recordingStart;
@@ -311,7 +399,9 @@ export function useSpeech() {
 
         vadCleanupRef.current = cleanup;
       }
-    } catch {
+    } catch (err) {
+      console.warn('[useSpeech] startRecording failed', err);
+      logHeard('cmd-fail', { at: 'start', err: String(err).slice(0, 80) });
       stopMeter();
       setError('Microphone access denied');
       setState('idle');

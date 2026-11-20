@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { getBase, isTauri } from '../lib/api';
+import { openWakeTap, type WakeTap } from '../lib/wakeTap';
 
 const CHUNK_MS = 2500;
 const WAKE_EVENT = 'jarvis-wake';
@@ -21,6 +22,15 @@ const USE_NATIVE_WAKE = false;
 // proyecto Open Jarvis?") — Whisper finishes that chunk a second or two
 // after the send, and treating it as a new wake aborted the reply.
 let lastCommandSentAt = 0;
+
+// When the wake chunk that held the last detected wake word started
+// recording.  The command recording takes its pre-roll from here (see
+// lib/wakeTap.ts), so words said with or right after "Jarvis" are kept.
+let lastWakeChunkStartedAt = 0;
+
+export function getLastWakeChunkStartedAt(): number {
+  return lastWakeChunkStartedAt;
+}
 
 export function markCommandSent(): void {
   lastCommandSentAt = Date.now();
@@ -109,6 +119,7 @@ export function useWakeWord(enabled: boolean) {
   const activeRef = useRef(false);
   const mimeRef = useRef('audio/webm');
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapRef = useRef<WakeTap | null>(null);
 
   const processChunk = useCallback(async (blob: Blob, startedAt: number) => {
     if (processingRef.current || blob.size < 1500) return;
@@ -128,6 +139,7 @@ export function useWakeWord(enabled: boolean) {
           return;
         }
         console.log('[WakeWord] Detected:', data.text);
+        lastWakeChunkStartedAt = startedAt;
         await focusWindow();
         window.dispatchEvent(new CustomEvent(WAKE_EVENT, { detail: data.text }));
       }
@@ -185,6 +197,12 @@ export function useWakeWord(enabled: boolean) {
         },
       });
       streamRef.current = stream;
+      try {
+        tapRef.current = openWakeTap(stream);
+      } catch (err) {
+        // Commands fall back to their own mic (no pre-roll).
+        console.warn('[WakeWord] PCM tap unavailable', err);
+      }
       mimeRef.current = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : 'audio/webm';
@@ -202,6 +220,8 @@ export function useWakeWord(enabled: boolean) {
     if (recorderRef.current?.state === 'recording') {
       try { recorderRef.current.stop(); } catch {}
     }
+    tapRef.current?.close();
+    tapRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     recorderRef.current = null;

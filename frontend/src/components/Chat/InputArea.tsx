@@ -6,7 +6,7 @@ import { fetchSavings, getBase } from '../../lib/api';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
 import { useTTS, isLikelySelfEcho } from '../../hooks/useTTS';
-import { WAKE_EVENT, INTERRUPT_EVENT, markCommandSent } from '../../hooks/useWakeWord';
+import { WAKE_EVENT, INTERRUPT_EVENT, markCommandSent, getLastWakeChunkStartedAt } from '../../hooks/useWakeWord';
 import { NOTCH_ACTION_EVENT } from '../../hooks/useNotchBridge';
 import type { NotchCommand } from '../../notch/state';
 import type { ChatMessage, ToolCallInfo, TokenUsage, MessageTelemetry } from '../../types';
@@ -110,8 +110,19 @@ export function InputArea() {
       stopSpeaking();
       resetStream();
 
+      // Spoken wakes record from the start of the wake chunk so nothing
+      // said with or right after "Jarvis" is lost; a notch tap has no
+      // wake word to cut, so it starts now.
+      const wakeText = typeof (e as CustomEvent).detail === 'string' ? (e as CustomEvent).detail as string : '';
+      const chunkStart = getLastWakeChunkStartedAt();
+      const preRollSince = !fromNotch && chunkStart && Date.now() - chunkStart < 7000
+        ? chunkStart
+        : undefined;
+
       startRecording({
         autoStop: true,
+        preRollSince,
+        wakeText,
         onAutoResult: (text) => {
           if (!text) return;
           setInput((prev) => {

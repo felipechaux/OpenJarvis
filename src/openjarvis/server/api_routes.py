@@ -792,6 +792,30 @@ async def transcribe_speech(request: Request):
     }
 
 
+@speech_router.post("/heard-log")
+async def speech_heard_log(request: Request):
+    """Let the webview note how a command recording went in heard.log.
+
+    The release app has no devtools, so without this a wake line with no
+    transcript after it could not be told apart: no speech, a dead mic
+    tap, or a failed upload.  Fields are free-form short strings.
+    """
+    from openjarvis.speech import heard_log
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed body, nothing to log
+        return {"ok": False}
+    kind = str(body.get("kind") or "client")[:16].replace(" ", "_")
+    fields = body.get("fields") or {}
+    clean = {
+        str(k)[:24].replace(" ", "_"): str(v)[:80].replace(" ", "_")
+        for k, v in list(fields.items())[:16]
+    }
+    heard_log.record(kind, str(body.get("text") or "")[:200], **clean)
+    return {"ok": True}
+
+
 @speech_router.get("/health")
 async def speech_health(request: Request):
     """Check if a speech backend is available."""
