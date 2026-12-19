@@ -8,7 +8,9 @@ Each tool is registered via ``@ToolRegistry.register("name")`` and implements
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import json
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -16,6 +18,20 @@ from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import ToolCall, ToolResult
+
+
+@dataclass
+class TurnControl:
+    """Request-local signals, separate from model-supplied tool arguments."""
+
+    progress: Callable[[str], None]
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+
+turn_control: contextvars.ContextVar[Optional[TurnControl]] = contextvars.ContextVar(
+    "turn_control", default=None
+)
+
 
 # ---------------------------------------------------------------------------
 # ToolSpec — metadata describing a tool's interface
@@ -244,7 +260,8 @@ class ToolExecutor:
         t0 = time.time()
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(tool.execute, **params)
+                ctx = contextvars.copy_context()
+                future = pool.submit(ctx.run, tool.execute, **params)
                 result = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             if self._bus:

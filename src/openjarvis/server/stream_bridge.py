@@ -23,6 +23,7 @@ from openjarvis.server.models import (
     StreamChoice,
     UsageInfo,
 )
+from openjarvis.tools._stubs import TurnControl, turn_control
 
 # EventTypes we subscribe to and their corresponding SSE event names
 _EVENT_MAP = {
@@ -113,9 +114,11 @@ class AgentStreamBridge:
         """Format an SSE event with an explicit ``event:`` field."""
         return f"event: {name}\ndata: {json.dumps(data)}\n\n"
 
-    def _run_agent(self) -> object:
+    def _run_agent(self, control: TurnControl) -> object:
         """Execute the agent synchronously (called via asyncio.to_thread)."""
         ctx = AgentContext()
+        if self._request.spoken_reply:
+            ctx.metadata["spoken_reply"] = True
         # Build conversation context from prior messages
         if len(self._request.messages) > 1:
             from openjarvis.core.types import Message, Role
@@ -140,7 +143,11 @@ class AgentStreamBridge:
         agent = self._agent.for_request(
             self._model, escalation_model=self._escalation_model
         )
-        return agent.run(input_text, context=ctx)
+        token = turn_control.set(control)
+        try:
+            return agent.run(input_text, context=ctx)
+        finally:
+            turn_control.reset(token)
 
     # ------------------------------------------------------------------
     # Public streaming interface
@@ -152,7 +159,13 @@ class AgentStreamBridge:
 
         # Kick off agent.run() in a background thread
         loop = asyncio.get_event_loop()
-        agent_task = asyncio.ensure_future(asyncio.to_thread(self._run_agent))
+
+        def progress(label: str) -> None:
+            if not control.cancelled.is_set():
+                loop.call_soon_threadsafe(self._queue.put_nowait, label)
+
+        control = TurnControl(progress)
+        agent_task = asyncio.create_task(asyncio.to_thread(self._run_agent, control))
 
         def _on_done(fut):
             loop.call_soon_threadsafe(self._queue.put_nowait, _DONE)
@@ -179,7 +192,9 @@ class AgentStreamBridge:
                 if item is _DONE:
                     break
 
-                if isinstance(item, Event):
+                if isinstance(item, str):
+                    yield self._format_named_event("computer_step", {"label": item})
+                elif isinstance(item, Event):
                     sse_name = _EVENT_MAP.get(item.event_type)
                     if sse_name:
                         yield self._format_named_event(sse_name, item.data)
@@ -247,7 +262,10 @@ class AgentStreamBridge:
             content = agent_result.content or ""
 
             if content:
-                words = content.split(" ")
+                # The agent already finished. Let the voice client split the
+                # whole answer into phrases and synthesize the next one now.
+                spoken = self._request.spoken_reply
+                words = [content] if spoken else content.split(" ")
                 for i, word in enumerate(words):
                     token = word if i == 0 else " " + word
                     chunk = ChatCompletionChunk(
@@ -260,7 +278,8 @@ class AgentStreamBridge:
                         ],
                     )
                     yield f"data: {chunk.model_dump_json()}\n\n"
-                    await asyncio.sleep(0.012)
+                    if not spoken:
+                        await asyncio.sleep(0.012)
 
             # Final chunk: finish_reason + usage
             prompt_tokens = agent_result.metadata.get("prompt_tokens", 0)
@@ -295,12 +314,12 @@ class AgentStreamBridge:
 
             yield "data: [DONE]\n\n"
 
-        except Exception:
-            # On error, cancel the agent task if still running
+        finally:
+            # Cancelling asyncio.to_thread alone leaves the desktop worker
+            # clicking. Signal this request even on disconnect/GeneratorExit.
+            control.cancelled.set()
             if not agent_task.done():
                 agent_task.cancel()
-            raise
-        finally:
             self._unsubscribe_all()
 
 

@@ -853,6 +853,8 @@ async def synthesize_speech(request: Request):
     # send only text/voice_id keep working unchanged.
     prosody: dict = {}
     if tts.backend_id == "edge_tts":
+        if body.get("conversational") is True:
+            prosody["conversational"] = True
         for key in ("rate", "pitch"):
             val = body.get(key)
             if isinstance(val, str) and val.strip():

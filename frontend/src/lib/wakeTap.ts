@@ -205,6 +205,16 @@ export function stripWakePrefix(text: string): string {
   return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : '';
 }
 
+/** True when a pre-rolled command transcript holds the wake word.  The
+ * pre-roll starts at the wake chunk, so a real wake is always in the audio
+ * and the command STT writes it ("Jarvis, enciende la luz").  Music that
+ * fooled the wake detector transcribes as lyrics or stock captions with no
+ * "Jarvis" in them — heard.log 2026-11-24: "¡Adiós!", "Y ya me hagas ti ya
+ * toda mi vida", while every real wake there had it. */
+export function hasWakeWord(text: string): boolean {
+  return WAKE_RE.test(text);
+}
+
 /** True when the wake transcript already holds words after the wake word,
  * i.e. the command was said in the same breath as "Jarvis". */
 export function wakeHasTail(wakeText: string): boolean {

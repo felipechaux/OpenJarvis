@@ -315,3 +315,87 @@ class TestCreateApp:
         engine = _make_engine()
         app = create_app(engine, "test-model")
         assert app.state.agent is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_spoken_reply_reaches_native_agent_only_for_requested_turn(stream):
+    from openjarvis.agents.native_react import NativeReActAgent
+    from openjarvis.core.events import EventBus
+    from openjarvis.prompt.spoken import SPOKEN_REPLY_PROMPT
+
+    engine = _make_engine("Final Answer: ¡Qué alegría!")
+    agent = NativeReActAgent(engine, "claude-cli/haiku")
+    # The streaming route needs a tool-equipped agent to use the bridge.
+    tool = MagicMock()
+    tool.spec.name = "example"
+    tool.spec.description = "Example"
+    tool.spec.parameters = {}
+    agent._tools = [tool]
+    app = create_app(engine, "claude-cli/haiku", agent=agent, bus=EventBus())
+    client = TestClient(app)
+    for spoken in (True, False):
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "claude-cli/haiku",
+                "messages": [{"role": "user", "content": "Gané el concurso"}],
+                "stream": stream,
+                "spoken_reply": spoken,
+            },
+        )
+        assert response.status_code == 200
+        prompt = engine.generate.call_args.args[0][0].content
+        assert prompt.count(SPOKEN_REPLY_PROMPT) == int(spoken)
+        assert "Action Input:" in prompt
+
+
+def test_stream_disconnect_signals_active_desktop_turn():
+    import asyncio
+    import threading
+
+    from openjarvis.agents._stubs import AgentResult
+    from openjarvis.core.events import EventBus
+    from openjarvis.server.models import ChatCompletionRequest
+    from openjarvis.server.stream_bridge import AgentStreamBridge
+    from openjarvis.tools._stubs import turn_control
+
+    stopped = threading.Event()
+
+    def run(text, context):
+        control = turn_control.get()
+        control.progress("Mac · Mirando la pantalla")
+        if control.cancelled.wait(timeout=3):
+            stopped.set()
+        return AgentResult(content="")
+
+    async def simulate():
+        agent = _make_agent()
+        agent.run.side_effect = run
+        req = ChatCompletionRequest(model="mock", messages=[], stream=True)
+        stream = AgentStreamBridge(agent, EventBus(), "mock", req).stream()
+        await anext(stream)
+        assert "event: computer_step" in await anext(stream)
+        await stream.aclose()
+        assert await asyncio.to_thread(stopped.wait, 1)
+
+    asyncio.run(simulate())
+
+
+def test_spoken_stream_delivers_complete_answer_without_word_replay():
+    import asyncio
+
+    from openjarvis.core.events import EventBus
+    from openjarvis.server.models import ChatCompletionRequest
+    from openjarvis.server.stream_bridge import AgentStreamBridge
+
+    async def simulate():
+        text = "¡Listo! La ventana está abierta."
+        req = ChatCompletionRequest(model="mock", messages=[], spoken_reply=True)
+        bridge = AgentStreamBridge(_make_agent(text), EventBus(), "mock", req)
+        chunks = [s async for s in bridge.stream() if s.startswith("data: {")]
+        contents = [
+            json.loads(s[6:])["choices"][0]["delta"].get("content") for s in chunks
+        ]
+        assert list(filter(None, contents)) == [text]
+
+    asyncio.run(simulate())

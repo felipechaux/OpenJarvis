@@ -1,14 +1,16 @@
+import { spokenReply } from '../../lib/spokenReply';
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Send, Square, Paperclip } from 'lucide-react';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat } from '../../lib/sse';
-import { fetchSavings, getBase } from '../../lib/api';
+import { useLiveSession } from '../../hooks/useLiveSession';
+import { fetchSavings, getBase, isTauri } from '../../lib/api';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
 import { useTTS, isLikelySelfEcho } from '../../hooks/useTTS';
 import { WAKE_EVENT, INTERRUPT_EVENT, markCommandSent, getLastWakeChunkStartedAt } from '../../hooks/useWakeWord';
 import { NOTCH_ACTION_EVENT } from '../../hooks/useNotchBridge';
-import type { NotchCommand } from '../../notch/state';
+import type { LiveMode, NotchCommand } from '../../notch/state';
 import type { ChatMessage, ToolCallInfo, TokenUsage, MessageTelemetry } from '../../types';
 
 // model_switch reports the model that answers now as "(claude-cli/haiku)".
@@ -19,6 +21,9 @@ const SLOW_TOOL_ACKS: Record<string, string> = {
 };
 
 export function InputArea() {
+  const live = useLiveSession();
+  const [liveOptions, setLiveOptions] = useState(false);
+  const desktopMac = isTauri() && navigator.platform.startsWith('Mac');
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -82,11 +87,11 @@ export function InputArea() {
   // submitted as soon as they stop talking — no second click needed.
   useEffect(() => {
     const onWake = (e: Event) => {
-      if (!speechEnabled || !speechAvailable) return;
+      if (useAppStore.getState().liveStatus || !speechEnabled || !speechAvailable) return;
       if (speechState !== 'idle') return;
       // A tap on the notch's mic is deliberate, never an echo of JARVIS.
       const fromNotch = (e as CustomEvent).detail === 'notch';
-      if (!fromNotch && isLikelySelfEcho()) {
+      if (!fromNotch && isLikelySelfEcho(getLastWakeChunkStartedAt() || Date.now())) {
         console.log('[WakeWord] Ignored self-echo:', (e as CustomEvent).detail);
         return;
       }
@@ -168,17 +173,18 @@ export function InputArea() {
   }, [input]);
 
   const stopStreaming = useCallback(() => {
+    stopSpeaking();
     abortRef.current?.abort();
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
     resetStream();
-  }, [resetStream]);
+  }, [resetStream, stopSpeaking]);
 
   const sendMessage = useCallback(async () => {
     const content = input.trim();
-    if (!content || streamState.isStreaming) return;
+    if (!content || streamState.isStreaming || useAppStore.getState().liveStatus) return;
 
     markCommandSent();
     stopSpeaking();
@@ -223,7 +229,9 @@ export function InputArea() {
     abortRef.current = controller;
 
     let accumulatedContent = '';
-    let ttsSentenceBuffer = '';
+    const speech = ttsEnabled
+      ? spokenReply(useAppStore.getState().settings.language, enqueueSpeech, controller.signal)
+      : null;
     let usage: TokenUsage | undefined;
     let complexity: { score: number; tier: string; suggested_max_tokens: number } | undefined;
     const toolCalls: ToolCallInfo[] = [];
@@ -250,7 +258,7 @@ export function InputArea() {
 
     try {
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        { model: selectedModel, messages: apiMessages, stream: true, spoken_reply: ttsEnabled, temperature, max_tokens: maxTokens },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
@@ -271,6 +279,9 @@ export function InputArea() {
               useAppStore.getState().setActiveModel(model);
             }
           } catch {}
+        } else if (eventName === 'computer_step') {
+          const { label } = JSON.parse(sseEvent.data);
+          if (typeof label === 'string') setStreamState({ phase: label });
         } else if (eventName === 'tool_call_start') {
           try {
             const data = JSON.parse(sseEvent.data);
@@ -341,7 +352,7 @@ export function InputArea() {
             if (delta?.content) {
               if (!ttftMs) ttftMs = Date.now() - startTime;
               accumulatedContent += delta.content;
-              ttsSentenceBuffer += delta.content;
+              speech?.push(delta.content);
               setStreamState({ content: accumulatedContent, phase: '' });
 
               const now = Date.now();
@@ -352,15 +363,6 @@ export function InputArea() {
                   toolCalls.length > 0 ? [...toolCalls] : undefined,
                 );
                 lastFlush = now;
-              }
-
-              // Speak each complete sentence as it arrives (skip abbreviation periods)
-              if (ttsEnabled && !controller.signal.aborted) {
-                const match = ttsSentenceBuffer.match(/^([\s\S]*?(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|No|Fig))[.!?;:])\s+/);
-                if (match) {
-                  enqueueSpeech(match[1].trim());
-                  ttsSentenceBuffer = ttsSentenceBuffer.slice(match[0].length);
-                }
               }
             }
             if (data.choices?.[0]?.finish_reason === 'stop') break;
@@ -381,6 +383,7 @@ export function InputArea() {
         });
       }
     } finally {
+      speech?.finish();
       if (!accumulatedContent) {
         accumulatedContent = 'No response was generated. Please try again.';
       }
@@ -411,17 +414,21 @@ export function InputArea() {
       };
       // Check if the response has digest audio available
       let audioMeta: { url: string } | undefined;
-      try {
-        const digestRes = await fetch(`${getBase()}/api/digest`);
-        if (digestRes.ok) {
-          const digest = await digestRes.json();
-          if (digest.audio_available) {
-            audioMeta = { url: `${getBase()}/api/digest/audio` };
+      if (toolCalls.some(tc => tc.tool === 'digest_collect') && !controller.signal.aborted) {
+        try {
+          const digestRes = await fetch(`${getBase()}/api/digest`, { signal: controller.signal });
+          if (digestRes.ok) {
+            const digest = await digestRes.json();
+            if (digest.audio_available) {
+              audioMeta = { url: `${getBase()}/api/digest/audio` };
+            }
           }
+        } catch {
+          // Optional audio or interrupted request.
         }
-      } catch {
-        // Not a digest response or server unavailable — skip
       }
+      // An interrupted turn must not overwrite a newer command.
+      if (abortRef.current !== controller) return;
 
       updateLastAssistant(
         convId,
@@ -431,7 +438,6 @@ export function InputArea() {
         telemetry,
         audioMeta,
       );
-      if (ttsEnabled && ttsSentenceBuffer.trim()) enqueueSpeech(ttsSentenceBuffer.trim());
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
@@ -457,27 +463,38 @@ export function InputArea() {
     updateLastAssistant,
     setStreamState,
     resetStream,
+    ttsEnabled,
     enqueueSpeech,
     stopSpeaking,
   ]);
+
+  const startLive = useCallback((mode: LiveMode, fromNotch = false) => {
+    if (useAppStore.getState().liveStatus) return;
+    window.dispatchEvent(new CustomEvent(INTERRUPT_EVENT));
+    stopStreaming();
+    setLiveOptions(false);
+    void live.start(mode, fromNotch);
+  }, [live.start, stopStreaming]);
 
   // Commands from the notch pill (via useNotchBridge): stop JARVIS, or send a
   // typed message / dropped file through the same path as the chat box.
   useEffect(() => {
     const onAction = (e: Event) => {
       const cmd = (e as CustomEvent<NotchCommand>).detail;
+      if (cmd.type === 'live-start') return startLive(cmd.mode, true);
+      if (cmd.type === 'live-answer') return live.answer(cmd.allow, cmd.id);
+      if (useAppStore.getState().liveStatus) live.stop();
       if (cmd.type === 'stop') {
-        stopSpeaking();
         stopStreaming();
       } else if (cmd.type === 'send' && cmd.text.trim()) {
-        stopSpeaking();
+        stopStreaming();
         autoSendAfterTranscriptionRef.current = true;
         setInput(cmd.text.trim());
       }
     };
     window.addEventListener(NOTCH_ACTION_EVENT, onAction);
     return () => window.removeEventListener(NOTCH_ACTION_EVENT, onAction);
-  }, [stopSpeaking, stopStreaming]);
+  }, [stopStreaming, startLive, live.stop, live.answer]);
 
   // Auto-send message when transcription finishes and input is updated
   useEffect(() => {
@@ -496,6 +513,38 @@ export function InputArea() {
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
+      {live.error && <p role="alert" className="mb-2 text-xs" style={{ color: 'var(--color-error)' }}>{live.error}</p>}
+      {liveOptions && !live.status && (
+        <div className="mb-2 rounded-xl p-3 text-sm" style={{ background: 'var(--color-bg-tertiary)' }}>
+          <p>Gemini Live recibirá tu voz. Si compartes pantalla, también recibirá una imagen por segundo de la principal o de ambas juntas. Puede consumir saldo de tu API.</p>
+          <div className="flex flex-wrap gap-3 mt-2 font-medium">
+            <button disabled={speechState !== 'idle' || streamState.isStreaming} onClick={() => startLive('voice')}>Solo voz</button>
+            <button disabled={speechState !== 'idle' || streamState.isStreaming} onClick={() => startLive('screen')}>Voz y pantalla principal</button>
+            <button disabled={speechState !== 'idle' || streamState.isStreaming} onClick={() => startLive('both')}>Voz y ambas pantallas</button>
+            <button onClick={() => setLiveOptions(false)}>Cancelar</button>
+          </div>
+        </div>
+      )}
+      {live.status ? (
+        <div className="rounded-2xl p-4 text-sm" style={{ background: 'var(--color-input-bg)', border: '1px solid var(--color-accent)' }}>
+          <div className="flex items-center justify-between gap-3">
+            <span role="status" className="flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-red-500" />{live.status}</span>
+            <button className="flex items-center gap-2 rounded-lg px-3 py-2 text-white bg-red-700" onClick={live.stop}><Square size={14} />Finalizar</button>
+          </div>
+          {live.pending && (
+            <div className="mt-3" role="group" aria-label="Autorizar una acción">
+              <p className="whitespace-pre-wrap break-words">{live.pending.tool === 'open_app' ? 'Abrir ' : ''}<bdi>{live.pending.value}</bdi></p>
+              {live.pending.tool === 'computer_task' && (
+                <p className="mt-1 text-xs">Claude recibirá capturas de todas las pantallas y podrá usar el ratón y el teclado para esta tarea.</p>
+              )}
+              <div className="mt-3 flex gap-4">
+                <button onClick={() => live.answer(false, live.pending?.id)}>Rechazar</button>
+                <button className="font-semibold" onClick={() => live.answer(true, live.pending?.id)}>Permitir una vez</button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : <>
       <div
         className={`jarvis-input-shell flex items-center gap-2 rounded-2xl px-4 py-3${streamState.isStreaming ? ' jarvis-streaming-input' : ''}`}
         style={{
@@ -526,6 +575,15 @@ export function InputArea() {
           </button>
         ) : (
           <div className="flex items-center gap-1">
+            {desktopMac && (
+              <button
+                onClick={() => setLiveOptions(v => !v)}
+                disabled={speechState !== 'idle'}
+                aria-expanded={liveOptions}
+                className="text-xs rounded-lg px-2 py-2 whitespace-nowrap disabled:opacity-40"
+                style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}
+              >En vivo</button>
+            )}
             {ttsSpeaking && (
               <button
                 onClick={stopSpeaking}
@@ -563,6 +621,7 @@ export function InputArea() {
           <kbd className="font-mono">Shift+Enter</kbd> for new line
         </span>
       </div>
+      </>}
     </div>
   );
 }

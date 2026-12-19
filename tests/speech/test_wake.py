@@ -13,6 +13,7 @@ from openjarvis.speech.wake import (
     detect_wake,
     is_hallucination,
     is_prompt_echo,
+    is_recited_wake,
     is_wake,
     matches_wake,
 )
@@ -153,3 +154,27 @@ def test_verify_rejects_a_recited_prompt():
     screen = FakeModel(["hey jarvis"])
     verify = FakeModel(["Hey Charlie. Hey Travis. Oye Harvey. Hey Jarvis."])
     assert detect_wake(screen, verify, "x.webm")[0] is False
+
+
+@pytest.mark.parametrize(
+    "text, recited",
+    [
+        # heard.log 2026-11-24: base recited the end of VERIFY_PROMPT on music.
+        ("oye jarvis. oye jarvis. oye jarvis.", True),
+        ("Oye Jarvis. Oye Jarvis. Oye Jarvis. Oye Jarvis.", True),
+        # Real wakes.
+        ("jarvis. oye jarvis. oye jarvis.", False),
+        ("hey jarvis. hey jarvis.", False),
+        ("oye jarvis.", False),
+        ("la la. la la. la la.", False),
+    ],
+)
+def test_is_recited_wake(text, recited):
+    assert is_recited_wake(text) is recited
+
+
+def test_verify_rejects_a_repeated_wake_phrase():
+    screen = FakeModel(["oye jarvis"])
+    verify = FakeModel([" Oye Jarvis. Oye Jarvis. Oye Jarvis."])
+    detected, _ = detect_wake(screen, verify, "x.webm")
+    assert not detected

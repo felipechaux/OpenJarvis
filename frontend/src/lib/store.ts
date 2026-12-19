@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { LiveApproval } from '../notch/state';
 import type {
   Conversation,
   ChatMessage,
@@ -81,7 +82,7 @@ interface Settings {
   speechEnabled: boolean;
   ttsEnabled: boolean;
   /** Subtle J.A.R.V.I.S.-style polish on spoken replies (EQ, light
-   *  compression, faint holographic reverb) applied in useTTS. */
+   *  compression and limiting) applied in useTTS. */
   voiceFx: boolean;
   /** J.A.R.V.I.S.-style interface chimes on wake, processing and reply
    *  (played by useEarcons). */
@@ -253,6 +254,10 @@ interface AppState {
 
   // Mic capture state — mirrored from useSpeech so presence visuals
   // (ArcReactor, notch) can react to the user's voice.
+  liveStatus: string;
+  liveError: string;
+  livePending: LiveApproval | null;
+  setLiveStatus: (status: string) => void;
   speechState: SpeechState;
   micLevel: number;
   setSpeechState: (state: SpeechState) => void;
@@ -502,6 +507,10 @@ export const useAppStore = create<AppState>((set, get) => {
     setTTSCaption: (text) => set({ ttsCaption: text }),
 
     // ── Mic ──────────────────────────────────────────────────────────
+    liveStatus: '',
+    liveError: '',
+    livePending: null,
+    setLiveStatus: (liveStatus) => set({ liveStatus }),
     speechState: 'idle',
     micLevel: 0,
     setSpeechState: (speechState) => set({ speechState }),

@@ -70,6 +70,7 @@ export class VadGate {
   private recent: number[] = [];
   private loudTicks = 0;
   private silenceStart = -1;
+  private speechStart = -1;
 
   constructor(tunables: Partial<VadTunables> = {}) {
     this.t = { ...VAD_DEFAULTS, ...tunables };
@@ -113,6 +114,7 @@ export class VadGate {
       this.loudTicks += 1;
       if (!this.speechStarted && this.loudTicks >= this.t.speechOnsetTicks) {
         this.speechStarted = true;
+        this.speechStart = elapsedMs - (this.loudTicks - 1) * this.t.tickMs;
         this.speechMs = this.loudTicks * this.t.tickMs;
       } else if (this.speechStarted) {
         this.speechMs += this.t.tickMs;
@@ -131,8 +133,12 @@ export class VadGate {
 
     if (this.silenceStart < 0) {
       this.silenceStart = elapsedMs;
-    } else if (elapsedMs - this.silenceStart > this.t.silenceHoldMs) {
-      return this.finish();
+    } else {
+      // Short commands need a shorter pause. For longer dictation leave room
+      // to think. Base the decision on speech duration before this silence.
+      const brief = this.silenceStart - this.speechStart < 3000;
+      const hold = brief ? Math.min(800, this.t.silenceHoldMs) : this.t.silenceHoldMs;
+      if (elapsedMs - this.silenceStart >= hold) return this.finish();
     }
     return 'listening';
   }

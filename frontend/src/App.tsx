@@ -197,12 +197,13 @@ export default function App() {
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
 
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
-  useWakeWord(setupDone && speechEnabled);
+  const live = useAppStore((s) => !!s.liveStatus);
+  useWakeWord(setupDone && speechEnabled && !live);
   useMainWindow({ setupDone, setupAttention, introPlaying: showIntro && !introDocked });
   useEarcons();
   useInteractionEarcons();
   useNotchBridge();
-  useSessionAnnouncements(setupDone);
+  useSessionAnnouncements(setupDone && !live);
   useChatIndexing(setupDone);
 
   // Global keyboard shortcuts

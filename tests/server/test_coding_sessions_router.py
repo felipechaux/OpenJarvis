@@ -93,7 +93,7 @@ def test_fast_summary_is_part_of_the_announcement(client, transcript):
 
     events = _poll(client)["events"]
     assert [e["text"] for e in events] == [
-        "Claude terminó en openjarvis. Se arregló Contactos. "
+        "Claude terminó en el proyecto Open. Se arregló Contactos. "
         "Tienes que habilitar Drive y Tasks."
     ]
     assert seen == [FINAL_REPLY]
@@ -118,13 +118,13 @@ def test_slow_summary_follows_as_its_own_announcement(client, transcript, monkey
     time.sleep(0.1)
 
     first = _poll(client)
-    assert [e["text"] for e in first["events"]] == ["Claude terminó en openjarvis."]
+    assert [e["text"] for e in first["events"]] == ["Claude terminó en el proyecto Open."]
 
     release.set()
     _wait_until(lambda: rm._events[0].get("_summary_done"))
     follow = _poll(client, after=first["last_id"])["events"]
     assert [(e["kind"], e["text"]) for e in follow] == [
-        ("summary", "Resumen de la sesión en openjarvis: Se arregló todo al final.")
+        ("summary", "Resumen de la sesión en el proyecto Open: Se arregló todo al final.")
     ]
 
 
@@ -133,7 +133,7 @@ def test_failed_summary_falls_back_to_first_sentence(client, transcript):
     _stop(client, transcript)
     _wait_until(lambda: rm._events[0].get("_summary_done"))
     assert _poll(client)["events"][0]["text"] == (
-        "Claude terminó en openjarvis: Restauré google.json y apliqué la "
+        "Claude terminó en el proyecto Open: Restauré google.json y apliqué la "
         "recomendación 1."
     )
 
@@ -141,7 +141,7 @@ def test_failed_summary_falls_back_to_first_sentence(client, transcript):
 def test_without_engine_uses_first_sentence(client, transcript):
     _stop(client, transcript)
     events = _poll(client)["events"]
-    assert events[0]["text"].startswith("Claude terminó en openjarvis: Restauré")
+    assert events[0]["text"].startswith("Claude terminó en el proyecto Open: Restauré")
 
 
 @pytest.mark.parametrize(
@@ -239,7 +239,7 @@ def test_antigravity_fast_summary_announcement(
 
     events = _poll(client)["events"]
     assert [e["text"] for e in events] == [
-        "Antigravity terminó en openjarvis. Se arregló Contactos. "
+        "Antigravity terminó en el proyecto Open. Se arregló Contactos. "
         "Tienes que habilitar Drive y Tasks."
     ]
     assert events[0]["cli"] == "antigravity"
@@ -261,7 +261,7 @@ def test_antigravity_fallback_to_first_sentence(
     _wait_until(lambda: rm._events[0].get("_summary_done"))
     events = _poll(client)["events"]
     assert events[0]["text"] == (
-        "Antigravity terminó en openjarvis: Restauré google.json y apliqué la "
+        "Antigravity terminó en el proyecto Open: Restauré google.json y apliqué la "
         "recomendación 1."
     )
 
@@ -298,4 +298,4 @@ def test_declared_stop_is_announced(client, agy_live):
         json={"workspacePaths": ["file:///x/openjarvis/repo"]},
     )
     assert res.json()["id"] is not None
-    assert rm._events[0]["text"] == "Antigravity terminó en openjarvis."
+    assert rm._events[0]["text"] == "Antigravity terminó en el proyecto Open."

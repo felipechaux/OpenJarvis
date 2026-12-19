@@ -43,6 +43,7 @@ import {
 import { ArcReactor } from '../components/Chat/ArcReactor';
 import type { AudioAnalyzerData } from '../hooks/useTTS';
 import { playEarcon } from '../lib/earcons';
+import { LiveButton, LivePanel } from './LivePanel';
 import './notch.css';
 
 const LABELS: Record<NotchState['presence'], string> = {
@@ -412,6 +413,10 @@ export function NotchPage() {
   const [hover, setHover] = useState(() => PREVIEW.has('hover'));
   const [draft, setDraft] = useState('');
   const [typing, setTyping] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+  const [liveError, setLiveError] = useState('');
+  const livePanel = !!state.live || choosing;
   const [copied, setCopied] = useState(false);
   // Name of the file just dropped, shown while the pill "swallows" it.
   const [swallowed, setSwallowed] = useState('');
@@ -441,7 +446,56 @@ export function NotchPage() {
   const moodTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clickTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
+  const liveProps = {
+    live: state.live, choosing, waiting,
+    toggle: () => {
+      input.current?.blur();
+      keyboard(false);
+      setLiveError('');
+      setChoosing(!choosing);
+    },
+    send: (cmd: NotchCommand) => {
+      if (cmd.type === 'live-start') {
+        setWaiting(true);
+        setLiveError('');
+      }
+      void command(cmd);
+    },
+  };
+
+  // Keep the microphone in the main webview. A tap on this window just
+  // requests a session, and only its acknowledgement shows it as live.
+  useEffect(() => {
+    if (state.live) {
+      setChoosing(false);
+      setWaiting(false);
+      setLiveError('');
+    }
+    if (state.live?.pending) setOpen(true);
+  }, [state.live]);
+  useEffect(() => {
+    if (!state.liveError) return;
+    setWaiting(false);
+    setLiveError(state.liveError);
+    setOpen(true);
+  }, [state.liveError]);
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => {
+      setWaiting(false);
+      setLiveError('Jarvis aún no responde. Espera a que termine de iniciar y vuelve a intentarlo.');
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  useEffect(() => {
+    if (!open && !waiting) {
+      setChoosing(false);
+      setLiveError('');
+    }
+  }, [open, waiting]);
+
   const dragging = useFileDrop((paths) => {
+    if (state.live) return;
     const [path] = paths;
     if (state.earcons) playEarcon('shutter');
     setSwallowed(baseName(path));
@@ -511,6 +565,7 @@ export function NotchPage() {
     }
     if (state.earcons && !open) playEarcon('reveal');
     setOpen(true);
+    if (livePanel) return;
     keyboard(true);
     setTimeout(() => input.current?.focus(), 80);
   };
@@ -642,7 +697,7 @@ export function NotchPage() {
 
   // An opened pill closes itself a while after the cursor leaves it, unless
   // something is being typed.
-  const keepOpen = typing || draft.trim() !== '';
+  const keepOpen = typing || draft.trim() !== '' || !!state.live?.pending || waiting;
   useEffect(() => {
     if (!open || hover || keepOpen) return;
     closeTimer.current = setTimeout(() => setOpen(false), AUTO_CLOSE_MS);
@@ -709,7 +764,7 @@ export function NotchPage() {
   const status = swallowed
     ? `Revisando ${swallowed}`
     : peek
-      ? `${track}${sessionsHint}Clic para abrir · ⌥Espacio`
+      ? `${track}${sessionsHint}Clic para abrir · En vivo · ⌥Espacio`
       : text || LABELS[presence];
   // Open header: a short state, never the spoken sentence (that is
   // highlighted in the reply below).
@@ -724,7 +779,7 @@ export function NotchPage() {
     peek ? 'notch--peek' : '',
     dragging ? 'notch--drop' : '',
     swallowed ? 'notch--swallow' : '',
-    asking && !open && !dragging ? 'notch--asking' : '',
+    asking && !state.live && !open && !dragging ? 'notch--asking' : '',
     sessionsWorking ? 'notch--sessions-busy' : '',
     music ? 'notch--music' : '',
     mood ? `notch--${mood}` : '',
@@ -766,12 +821,12 @@ export function NotchPage() {
         </span>
       </div>
       <div ref={body} className="notch__body">
-        {dragging ? (
+        {dragging && !state.live ? (
           <div className="notch__dropzone">
             <FileDown size={18} strokeWidth={1.8} />
             Suelta el archivo y JARVIS lo revisa
           </div>
-        ) : asking && !open ? (
+        ) : asking && !state.live && !open ? (
           <PromptCard session={asking} onAnswer={answer} />
         ) : open ? (
           <div className="notch__panel">
@@ -781,6 +836,7 @@ export function NotchPage() {
                 <div className="notch__brand">J.A.R.V.I.S</div>
                 <div className="notch__status">{headStatus}</div>
               </div>
+              <LiveButton {...liveProps} />
               <button
                 type="button"
                 className="notch__btn notch__expand"
@@ -794,87 +850,93 @@ export function NotchPage() {
                 {mainOpen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
               </button>
             </div>
-            {asking && <PromptCard session={asking} onAnswer={answer} />}
-            <SessionChips sessions={sessions} target={target} onTarget={setTarget} />
-            <NowPlayingRow now={now} onControl={mediaControl} />
-            <div
-              ref={reply}
-              className="notch__reply"
-              // Scrolling or selecting inside the reply must not close the pill.
-              onClick={(e) => e.stopPropagation()}
-            >
-              {spoken ? (
-                <>
-                  {replyText.slice(0, spoken[0])}
-                  <mark>{replyText.slice(spoken[0], spoken[1])}</mark>
-                  {replyText.slice(spoken[1])}
-                </>
-              ) : (
-                replyText
-              )}
-            </div>
-            <div className="notch__controls" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="notch__btn"
-                title="Hablar"
-                disabled={presence === 'listening'}
-                onClick={() => command({ type: 'listen' })}
-              >
-                <Mic size={15} />
-              </button>
-              <button
-                type="button"
-                className="notch__btn notch__btn--stop"
-                title="Detener"
-                disabled={!busy}
-                onClick={() => command({ type: 'stop' })}
-              >
-                <Square size={13} />
-              </button>
-              <button
-                type="button"
-                className="notch__btn"
-                title={copied ? 'Copiado' : 'Copiar respuesta'}
-                disabled={!state.reply}
-                onClick={copy}
-              >
-                {copied ? <Check size={15} /> : <Copy size={15} />}
-              </button>
-              <form
-                className="notch__ask"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  send();
-                }}
-              >
-                <input
-                  ref={input}
-                  value={draft}
-                  placeholder={
-                    targetSession ? `Escríbele a ${targetSession.project}…` : 'Escríbele a JARVIS…'
-                  }
-                  spellCheck={false}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    setSendError('');
-                  }}
-                  onMouseDown={() => keyboard(true)}
-                  onFocus={() => setTyping(true)}
-                  onBlur={() => setTyping(false)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') done();
-                  }}
-                />
-                <button type="submit" className="notch__btn" title="Enviar" disabled={!draft.trim()}>
-                  <SendHorizontal size={15} />
-                </button>
-              </form>
-            </div>
-            {sendError && <div className="notch__error">{sendError}</div>}
+            {liveError && <div className="notch__error" role="alert">{liveError}</div>}
+            {livePanel ? <LivePanel {...liveProps} /> : (
+              <>
+                {asking && <PromptCard session={asking} onAnswer={answer} />}
+                <SessionChips sessions={sessions} target={target} onTarget={setTarget} />
+                <NowPlayingRow now={now} onControl={mediaControl} />
+                <div
+                  ref={reply}
+                  className="notch__reply"
+                  // Scrolling or selecting inside the reply must not close the pill.
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {spoken ? (
+                    <>
+                      {replyText.slice(0, spoken[0])}
+                      <mark>{replyText.slice(spoken[0], spoken[1])}</mark>
+                      {replyText.slice(spoken[1])}
+                    </>
+                  ) : (
+                    replyText
+                  )}
+                </div>
+                <div className="notch__controls" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="notch__btn"
+                    title="Hablar"
+                    disabled={presence === 'listening'}
+                    onClick={() => command({ type: 'listen' })}
+                  >
+                    <Mic size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notch__btn notch__btn--stop"
+                    title="Detener"
+                    disabled={!busy}
+                    onClick={() => command({ type: 'stop' })}
+                  >
+                    <Square size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notch__btn"
+                    title={copied ? 'Copiado' : 'Copiar respuesta'}
+                    disabled={!state.reply}
+                    onClick={copy}
+                  >
+                    {copied ? <Check size={15} /> : <Copy size={15} />}
+                  </button>
+                  <form
+                    className="notch__ask"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      send();
+                    }}
+                  >
+                    <input
+                      ref={input}
+                      value={draft}
+                      placeholder={
+                        targetSession ? `Escríbele a ${targetSession.project}…` : 'Escríbele a JARVIS…'
+                      }
+                      spellCheck={false}
+                      onChange={(e) => {
+                        setDraft(e.target.value);
+                        setSendError('');
+                      }}
+                      onMouseDown={() => keyboard(true)}
+                      onFocus={() => setTyping(true)}
+                      onBlur={() => setTyping(false)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') done();
+                      }}
+                    />
+                    <button type="submit" className="notch__btn" title="Enviar" disabled={!draft.trim()}>
+                      <SendHorizontal size={15} />
+                    </button>
+                  </form>
+                </div>
+                {sendError && <div className="notch__error">{sendError}</div>}
+              </>
+            )}
           </div>
         ) : (
           <div ref={line} className="notch__line">
+            {state.live && <span className="notch__live-dot" aria-hidden />}
             {status}
           </div>
         )}

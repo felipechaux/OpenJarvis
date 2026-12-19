@@ -1,3 +1,4 @@
+import { spokenReply } from '../lib/spokenReply';
 import { useEffect } from 'react';
 import { ChatArea } from '../components/Chat/ChatArea';
 import { SystemPanel } from '../components/Chat/SystemPanel';
@@ -138,12 +139,15 @@ REGLAS ABSOLUTAS:
       });
 
       let accumulated = '';
-      let ttsBuffer = '';
+      const speech = ttsEnabled
+        ? spokenReply(useAppStore.getState().settings.language, enqueueSpeech, controller.signal)
+        : null;
       try {
         for await (const event of streamChat({
           model: selectedModel,
           messages: [{ role: 'user', content: greetingPrompt }],
           stream: true,
+          spoken_reply: ttsEnabled,
           temperature: 0.7,
         }, controller.signal)) {
           if (event.event === 'tool_call_start') {
@@ -162,29 +166,16 @@ REGLAS ABSOLUTAS:
               const delta = data.choices?.[0]?.delta?.content;
               if (delta) {
                 accumulated += delta;
-                ttsBuffer += delta;
+                speech?.push(delta);
                 setStreamState({ content: accumulated });
                 updateLastAssistant(convId!, accumulated);
-
-                // Speak each complete sentence as it arrives (skip abbreviation periods)
-                if (ttsEnabled && !controller.signal.aborted) {
-                  const match = ttsBuffer.match(/^([\s\S]*?(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|No|Fig))[.!?;:])\s+/);
-                  if (match) {
-                    enqueueSpeech(match[1].trim());
-                    ttsBuffer = ttsBuffer.slice(match[0].length);
-                  }
-                }
               }
               if (data.choices?.[0]?.finish_reason === 'stop') break;
             } catch {}
           }
         }
 
-        // Speak any remaining text after the stream ends
-        if (ttsEnabled && !controller.signal.aborted) {
-          const remaining = ttsBuffer.trim();
-          if (remaining) enqueueSpeech(remaining);
-        }
+        speech?.finish();
         // Only a delivered briefing counts; a failed one retries next launch.
         if (accumulated.trim()) markGreetedToday();
 

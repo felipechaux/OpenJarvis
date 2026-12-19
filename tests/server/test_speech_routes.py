@@ -209,3 +209,15 @@ def test_wake_word_detect_uses_two_stage_detector(app_with_speech, monkeypatch):
         "text": "jarvis, como porque tiene la música",
     }
     assert seen["models"] == (tiny, base)
+
+
+def test_conversational_delivery_only_for_edge():
+    for backend in ("edge_tts", "kokoro"):
+        client, tts = _synth_client(backend)
+        response = client.post(
+            "/v1/speech/synthesize",
+            json={"text": "¡Qué alegría!", "conversational": True},
+        )
+        assert response.status_code == 200
+        kwargs = tts.synthesize.call_args.kwargs
+        assert kwargs.get("conversational", False) is (backend == "edge_tts")

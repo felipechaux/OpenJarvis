@@ -421,3 +421,45 @@ def test_antigravity_sessions_start_on_a_strong_model(monkeypatch, tmp_path):
     quota.park("antigravity/")
     assert launcher._antigravity_model(SimpleNamespace(antigravity_model="")) == ""
     quota.clear()
+
+
+def test_spanish_launch_and_calendar_are_distinct(tmp_path, monkeypatch):
+    from openjarvis.agents.fast_paths import match_fast_path
+    from openjarvis.tools import launcher
+
+    apps = {name: tmp_path / f"{name}.app" for name in ("Calendar", "Calculator")}
+    monkeypatch.setattr(launcher, "_installed_apps", lambda: apps)
+    monkeypatch.setattr(launcher, "_not_macos", lambda _: None)
+    monkeypatch.setattr(launcher, "_spanish_names", lambda _: ("Calculadora",))
+    run = MagicMock()
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    path = match_fast_path("Jarvis, abre la calculadora.", {"open_app"})
+    result = OpenAppTool().execute(**path.arguments)
+    assert path.reply(result) == "Abrí Calculadora."
+    assert run.call_args.args[0] == ["open", "-a", str(apps["Calculator"])]
+    assert resolve_app("el calendario")[0] == apps["Calendar"]
+    assert resolve_app("calculadora", {"calculadora": "Calendar"})[0] == apps["Calendar"]
+    assert resolve_app("cal")[0] is None
+    assert resolve_app("/tmp/Calculator.app")[0] is None
+
+
+def test_localized_nested_app_and_blocked_bundle(tmp_path, monkeypatch):
+    import plistlib
+
+    import pytest
+
+    from openjarvis.tools import computer_mcp, launcher
+
+    app = tmp_path / "Utilities" / "Example.app"
+    resources = app / "Contents" / "Resources"
+    resources.mkdir(parents=True)
+    (resources / "InfoPlist.loctable").write_bytes(plistlib.dumps({
+        "es": {"CFBundleDisplayName": "Aplicación de prueba"},
+    }))
+    (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.apple.Terminal",
+    }))
+    monkeypatch.setattr(launcher, "_APP_DIRS", (tmp_path,))
+    assert resolve_app("la aplicacion de prueba")[0] == app
+    with pytest.raises(computer_mcp.ActionRefused):
+        computer_mcp.open_app("la aplicación de prueba")

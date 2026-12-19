@@ -62,6 +62,19 @@ def _project(cwd: str) -> str:
     return p.parent.name if p.name == "repo" else p.name
 
 
+def _spoken(project: str) -> str:
+    """The project name as announced, without the wake word in it.
+
+    These announcements play through the speakers the wake mic listens to;
+    "Claude terminó en openjarvis" woke JARVIS with its own voice
+    (2026-11-24 live test).  "openjarvis" → "el proyecto Open".
+    """
+    rest = re.sub(r"(?i)jarvis", "", project).strip(" -_.")
+    if rest == project:
+        return project
+    return f"el proyecto {rest.capitalize()}" if rest else "tu asistente"
+
+
 def summarize_reply(text: str, limit: int = 180) -> str:
     """First sentence of Claude's last reply, stripped of markdown, for speech."""
     text = re.sub(r"```.*?```", " ", text or "", flags=re.S)
@@ -249,12 +262,12 @@ def event_from_hook(
     if kind == "Stop":
         if payload.get("stop_hook_active"):
             return None  # a Stop hook re-entering; not a new turn end
-        text = f"{cli_label} terminó en {project}."
+        text = f"{cli_label} terminó en {_spoken(project)}."
     elif kind == "Notification":
         if "permission" in message.lower():
             tool = re.search(r"to use (\w+)", message)
             what = f" para usar {tool.group(1)}" if tool else ""
-            text = f"{cli_label} pide permiso en {project}{what}."
+            text = f"{cli_label} pide permiso en {_spoken(project)}{what}."
         else:
             # "waiting for your input" repeats the Stop announcement.
             return None
@@ -333,11 +346,13 @@ def _summarize_later(event: Dict[str, Any], summarize: Callable[[str], str]) -> 
     with _lock:
         if not event.get("_served"):
             if summary:
-                event["text"] = f"{cli_label} terminó en {project}. {summary}"
+                event["text"] = f"{cli_label} terminó en {_spoken(project)}. {summary}"
             else:
                 first = summarize_reply(reply)
                 if first:
-                    event["text"] = f"{cli_label} terminó en {project}: {first}"
+                    event["text"] = (
+                        f"{cli_label} terminó en {_spoken(project)}: {first}"
+                    )
         elif summary:
             _events.append(
                 {
@@ -349,7 +364,7 @@ def _summarize_later(event: Dict[str, Any], summarize: Callable[[str], str]) -> 
                     "project": project,
                     "session_id": event.get("session_id", ""),
                     "message": "",
-                    "text": f"Resumen de la sesión en {project}: {summary}",
+                    "text": f"Resumen de la sesión en {_spoken(project)}: {summary}",
                     "announced": False,
                     "transcript_path": "",
                 }
@@ -382,7 +397,7 @@ def _finalize(event: Dict[str, Any], now: float) -> bool:
         return True
     summary = summarize_reply(_last_reply(path))
     if summary:
-        event["text"] = f"{cli_label} terminó en {event['project']}: {summary}"
+        event["text"] = f"{cli_label} terminó en {_spoken(event['project'])}: {summary}"
     event["transcript_path"] = ""
     return True
 

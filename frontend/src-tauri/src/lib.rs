@@ -998,6 +998,9 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     for (key, value) in read_cloud_keys() {
         cmd.env(&key, &value);
     }
+    if let Ok(token) = live_token() {
+        cmd.env("OPENJARVIS_LIVE_TOKEN", token);
+    }
     let jarvis_child = cmd.spawn();
 
     match jarvis_child {
@@ -1123,6 +1126,21 @@ fn api_base() -> String {
 #[tauri::command]
 async fn get_setup_status(state: tauri::State<'_, SharedStatus>) -> Result<SetupStatus, String> {
     Ok(state.lock().await.clone())
+}
+
+/// Authenticate the desktop to its own loopback WebSocket. Never put this
+/// per-launch secret in a URL, settings, logs or the frontend bundle.
+#[tauri::command]
+fn live_token() -> Result<String, String> {
+    use std::io::Read;
+    static TOKEN: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0_u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }).clone()
 }
 
 #[tauri::command]
@@ -2272,6 +2290,7 @@ pub fn run() {
             get_setup_status,
             choose_engine,
             get_api_base,
+            live_token,
             wake_ready,
             start_backend,
             stop_backend,

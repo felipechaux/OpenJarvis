@@ -22,7 +22,7 @@ from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall, ToolResult, _message_to_dict
 from openjarvis.engine import quota
 from openjarvis.engine._stubs import InferenceEngine
-from openjarvis.tools._stubs import BaseTool, build_tool_descriptions
+from openjarvis.tools._stubs import BaseTool, build_tool_descriptions, turn_control
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +440,10 @@ class NativeReActAgent(ToolUsingAgent):
             skill_few_shot_examples=self._skill_few_shot_examples,
         )
         base_persona = builder.build().strip()
+        if context and context.metadata.get("spoken_reply"):
+            from openjarvis.prompt.spoken import SPOKEN_REPLY_PROMPT
+
+            base_persona += "\n\n" + SPOKEN_REPLY_PROMPT
 
         if dynamic_tools:
             from openjarvis.agents.tool_selection import (
@@ -471,15 +475,29 @@ class NativeReActAgent(ToolUsingAgent):
             react_instructions = _strip_thought_protocol(react_instructions)
         return base_persona + "\n\n---\n\n" + react_instructions
 
-    def _try_fast_path(self, input: str) -> Optional[AgentResult]:
-        """Handle simple commands with one tool call and no model call."""
+    def _try_fast_path(
+        self, input: str, context: Optional[AgentContext] = None
+    ) -> Optional[AgentResult]:
+        """Handle simple commands with at most one tool call and no model call."""
         try:
             from openjarvis.core.config import load_config
             if not load_config().agent.fast_paths:
                 return None
         except Exception:
             pass
-        from openjarvis.agents.fast_paths import match_fast_path
+        from openjarvis.agents.fast_paths import match_fast_path, spoken_greeting
+
+        if context and context.metadata.get("spoken_reply"):
+            previous = next(
+                (m.content for m in reversed(context.conversation.messages)
+                 if m.role == Role.ASSISTANT), ""
+            )
+            greeting = spoken_greeting(input, previous or "")
+            if greeting:
+                self._emit_turn_end(turns=0)
+                return AgentResult(
+                    content=greeting, turns=0, metadata={"fast_path": "greeting"}
+                )
 
         path = match_fast_path(input, {t.spec.name for t in self._tools})
         if path is None:
@@ -594,7 +612,7 @@ class NativeReActAgent(ToolUsingAgent):
     ) -> AgentResult:
         self._emit_turn_start(input)
 
-        fast = self._try_fast_path(input)
+        fast = self._try_fast_path(input, context)
         if fast is not None:
             return fast
 
@@ -663,7 +681,10 @@ class NativeReActAgent(ToolUsingAgent):
             "total_tokens": 0,
         }
 
+        control = turn_control.get()
         for _turn in range(self._max_turns):
+            if control and control.cancelled.is_set():
+                return AgentResult(content="", turns=turns)
             turns += 1
 
             if self._loop_guard:
@@ -760,6 +781,8 @@ class NativeReActAgent(ToolUsingAgent):
                     messages.append(Message(role=Role.USER, content=observation))
                     continue
 
+            if control and control.cancelled.is_set():
+                return AgentResult(content="", turns=turns)
             tool_result = session_guard.check(tool_call, tainted)
             if tool_result is not None:
                 logger.warning(

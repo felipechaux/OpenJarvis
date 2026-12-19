@@ -264,3 +264,43 @@ def test_speech_package_registers_edge_tts(monkeypatch):
     importlib.reload(openjarvis.speech)
 
     assert TTSRegistry.contains("edge_tts")
+
+
+def test_conversational_delivery_relative_to_config():
+    from openjarvis.speech.edge_tts_backend import EdgeTTSBackend
+
+    backend = EdgeTTSBackend(voice_id="es-MX-JorgeNeural", rate="-8%", pitch="-6Hz")
+    samples = [
+        ("¡Qué buena noticia!", "+2%", "-2Hz"),
+        ("Lo siento mucho.", "-11%", "-7Hz"),
+        ("Qué duro, señor.", "-11%", "-7Hz"),
+        ("No hay novedades.", "-4%", "-6Hz"),
+        ("¿Le aviso mañana?", "-3%", "-3Hz"),
+        ("Buenos días, señor.", "-2%", "-4Hz"),
+        ("¡Cuidado!", "-1%", "-5Hz"),
+        ("Luz encendida.", "+0%", "-6Hz"),
+        ("La reunión de mañana empieza a las ocho.", "-4%", "-6Hz"),
+    ]
+    with patch("edge_tts.Communicate") as synth:
+        for text, rate, pitch in samples:
+            backend.synthesize(text, conversational=True)
+            synth.assert_called_with(
+                text, voice="es-MX-JorgeNeural", rate=rate, pitch=pitch
+            )
+
+
+def test_conversational_delivery_respects_explicit_voice_and_prosody():
+    from openjarvis.speech.edge_tts_backend import EdgeTTSBackend
+
+    with patch("edge_tts.Communicate") as synth:
+        EdgeTTSBackend().synthesize(
+            "Good morning, Bogotá!",
+            conversational=True,
+            voice_id="en-GB-RyanNeural",
+            rate="+1%",
+            pitch="-4Hz",
+            speed=1.1,
+        )
+        synth.assert_called_with(
+            "Good morning, Bogotá!", voice="en-GB-RyanNeural", rate="+11%", pitch="-4Hz"
+        )

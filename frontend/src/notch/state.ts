@@ -1,8 +1,13 @@
 import type { Presence } from '../hooks/usePresence';
 
+export type LiveMode = 'voice' | 'screen' | 'both';
+export type LiveApproval = { id: string; tool: 'open_app' | 'computer_task'; value: string };
+
 /// What the main window tells the notch pill (Tauri event `notch:state`).
 export interface NotchState {
   presence: Presence;
+  live?: { pending: LiveApproval | null };
+  liveError?: string;
   /// Status line: tool in progress, or the sentence being spoken.
   text: string;
   /// JARVIS's last reply (paragraphs kept), scrollable when the pill is open.
@@ -35,6 +40,8 @@ export const NOTCH_GAZE_EVENT = 'notch:gaze';
 export const NOTCH_SHORTCUT = 'Alt+Space';
 
 export type NotchCommand =
+  | { type: 'live-start'; mode: LiveMode }
+  | { type: 'live-answer'; id: string; allow: boolean }
   /// Cut JARVIS off: stop speaking and drop the reply in flight.
   | { type: 'stop' }
   /// Open the mic, as if the wake word was heard.

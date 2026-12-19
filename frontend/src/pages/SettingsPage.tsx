@@ -744,7 +744,7 @@ export function SettingsPage() {
                 />
               </button>
             </SettingRow>
-            <SettingRow label="Text-to-Speech" description="Jarvis speaks responses aloud using Kokoro (local, open-source)">
+            <SettingRow label="Text-to-Speech" description="Jarvis reads replies aloud with the configured speech service">
               <button
                 onClick={() => { updateSettings({ ttsEnabled: !settings.ttsEnabled }); showSaved(); }}
                 className="relative w-11 h-6 rounded-full transition-colors cursor-pointer"
@@ -761,7 +761,7 @@ export function SettingsPage() {
             </SettingRow>
             <SettingRow
               label="Voz J.A.R.V.I.S. / Voice FX"
-              description="Subtle holographic polish on spoken replies (EQ, light compression, faint reverb)"
+              description="Warm, clear sound with gentle equalization and compression"
             >
               <button
                 onClick={() => { updateSettings({ voiceFx: !settings.voiceFx }); showSaved(); }}

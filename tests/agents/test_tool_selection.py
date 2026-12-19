@@ -61,3 +61,9 @@ def test_brief_tools_are_listed_as_signatures():
     assert "### custom_mcp_tool" in text
     assert "- spotify(query*, limit): Does spotify things." in text
     assert "Long explanation" not in text.split("### Other tools")[1]
+
+
+def test_desktop_controls_do_not_require_a_known_app_name():
+    for command in ("en FL Studio pulsa play", "crea una tabla en Numbers", "usa Blender"):
+        full, _ = select_tools([_tool("computer_task")], [command])
+        assert _names(full) == ["computer_task"]

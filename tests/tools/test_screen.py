@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 from openjarvis.agents.fast_paths import match_fast_path
 from openjarvis.agents.session_guard import TRUSTED_OUTPUT_TOOLS
 from openjarvis.engine import quota
 from openjarvis.tools import screen
-from openjarvis.tools.screen import LookAtScreenTool
+from openjarvis.tools.screen import LookAtScreenTool, _has_screen_permission
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +83,26 @@ def test_missing_permission_is_explained(monkeypatch):
     monkeypatch.setattr(screen, "_has_screen_permission", lambda: False)
     result = LookAtScreenTool().execute()
     assert not result.success and "Screen Recording" in result.content
+
+
+@pytest.mark.parametrize(
+    "checks,prompt,granted,expected",
+    [
+        ([True], True, False, True),
+        ([False], True, True, True),
+        ([False, True], True, False, True),
+        ([False, False], True, False, False),
+        ([False], False, False, False),
+    ],
+)
+def test_screen_access_after_prompt(monkeypatch, checks, prompt, granted, expected):
+    cg = Mock()
+    cg.CGPreflightScreenCaptureAccess.side_effect = checks
+    cg.CGRequestScreenCaptureAccess.return_value = granted
+    monkeypatch.setattr(screen.ctypes.util, "find_library", lambda _: "CoreGraphics")
+    monkeypatch.setattr(screen.ctypes.cdll, "LoadLibrary", lambda _: cg)
+    assert _has_screen_permission(request=prompt) is expected
+    assert cg.CGRequestScreenCaptureAccess.call_count == int(prompt and not checks[0])
 
 
 def test_screen_output_is_untrusted():

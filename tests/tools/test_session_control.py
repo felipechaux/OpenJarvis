@@ -138,7 +138,7 @@ class TestEventsRouter:
         stop = router_mod.event_from_hook(
             {"hook_event_name": "Stop", "cwd": "/x/openjarvis/repo", "session_id": "s"}
         )
-        assert stop["text"] == "Claude terminó en openjarvis."
+        assert stop["text"] == "Claude terminó en el proyecto Open."
         perm = router_mod.event_from_hook(
             {
                 "hook_event_name": "Notification",
@@ -179,7 +179,7 @@ class TestEventsRouter:
         assert router_mod._finalize(event, event["ts"]) is False
         assert router_mod._finalize(event, event["ts"] + 5) is True
         assert event["text"] == (
-            "Claude terminó en openjarvis: Arreglé los tests de coding_sessions."
+            "Claude terminó en el proyecto Open: Arreglé los tests de coding_sessions."
         )
 
     def test_summary_is_truncated(self) -> None:
@@ -219,7 +219,7 @@ class TestEventsRouter:
         events = client.get(f"/v1/coding-sessions/events?after={before}").json()[
             "events"
         ]
-        assert [e["text"] for e in events] == ["Claude terminó en openjarvis."]
+        assert [e["text"] for e in events] == ["Claude terminó en el proyecto Open."]
         eid = events[0]["id"]
         assert client.post(f"/v1/coding-sessions/events/{eid}/announced").json()["ok"]
         after = client.get(f"/v1/coding-sessions/events?after={before}").json()

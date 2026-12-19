@@ -153,3 +153,37 @@ def test_briefing_data_reaches_the_model_before_it_answers():
     assert engine.generate.call_count == 1
     sent = str(engine.generate.call_args)
     assert "Observation: Bogotá: Cloudy +11°C" in sent and "Observation: [gmail] Rappi" in sent
+
+
+@pytest.mark.parametrize(
+    "command,screen",
+    [
+        ("Jarvis, mira la pantalla del MacBook", "builtin"),
+        ("mira la del portátil", "builtin"),
+        ("¿Qué ves en el monitor externo?", "external"),
+        ("describe la pantalla principal", "main"),
+        ("mira la pantalla donde está el cursor", "cursor"),
+    ],
+)
+def test_named_screen_skips_the_routing_model(command, screen):
+    path = match_fast_path(command, {"look_at_screen"})
+    assert path and path.arguments == {"screen": screen}
+
+
+def test_spoken_greetings_are_local_and_do_not_swallow_followups():
+    from openjarvis.agents._stubs import AgentContext
+    from openjarvis.agents.fast_paths import spoken_greeting
+    from openjarvis.agents.native_react import NativeReActAgent
+    from openjarvis.core.types import Message, Role
+
+    engine = MagicMock()
+    agent = NativeReActAgent(engine, "claude-cli/haiku")
+    context = AgentContext(metadata={"spoken_reply": True})
+    result = agent.run("¡Gracias, Jarvis!", context=context)
+    assert result.content == "Con gusto."
+    context.conversation.add(Message(role=Role.ASSISTANT, content=result.content))
+    assert agent.run("gracias", context=context).content == "Cuando quiera."
+    assert agent._try_fast_path("gracias", AgentContext()) is None
+    assert spoken_greeting("Hola, ¿qué tengo hoy?", "") is None
+    assert spoken_greeting("gracias, abre Notas", "") is None
+    engine.generate.assert_not_called()

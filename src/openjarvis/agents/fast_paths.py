@@ -38,6 +38,29 @@ def _normalize(text: str) -> str:
     return text.strip(" ,")
 
 
+# Short, self-contained Spanish exchanges only. A follow-up with a request
+# ("gracias, y ahora…") still needs the full conversation and tool routing.
+_SOCIAL = {
+    "hola": ("Hola, ¿cómo va todo?", "Hola, lo escucho."),
+    "buenos días": ("Buenos días, ¿cómo amaneció?", "Muy buenos días."),
+    "buenas tardes": ("Buenas tardes, lo escucho.", "Buenas tardes."),
+    "buenas noches": ("Buenas noches, señor.", "Muy buenas noches."),
+    "gracias": ("Con gusto.", "Cuando quiera."),
+    "muchas gracias": ("Con mucho gusto.", "Cuando quiera."),
+    "me escuchas": ("Sí, lo escucho.", "Sí, aquí estoy."),
+    "estás ahí": ("Aquí estoy.", "Sí, lo escucho."),
+}
+
+
+def spoken_greeting(text: str, previous: str) -> Optional[str]:
+    key = _normalize(text).casefold().strip("¿¡")
+    key = re.sub(r"[, ]+jarvis$", "", key)
+    replies = _SOCIAL.get(key)
+    if not replies:
+        return None
+    return replies[1] if previous.strip() == replies[0] else replies[0]
+
+
 # ── Spotify ────────────────────────────────────────────────────────────────
 
 _MUSIC = r"(?:la\s+)?(?:m[uú]sica|canci[oó]n|spotify|reproducci[oó]n)"
@@ -149,7 +172,7 @@ def _open_app_reply(result: ToolResult) -> Optional[str]:
         return None
     m = _OPENED_RE.match(result.content or "")
     name = m.group("name") if m else "La aplicación"
-    return f"{name} abierto, señor."
+    return f"Abrí {result.metadata.get('display_name') or name}."
 
 
 def _match_open_app(text: str) -> Optional[FastPath]:
@@ -304,7 +327,20 @@ def _screen_reply(result: ToolResult) -> Optional[str]:
     return (result.content or None) if result.success else None
 
 
+_NAMED_SCREEN = re.compile(
+    r"^(?:mira|describe|qu[eé] (?:ves|hay) en) (?:mi |el |la )?"
+    r"(?:(?P<builtin>pantalla (?:interna|integrada|del (?:port[aá]til|macbook))"
+    r"|del (?:port[aá]til|macbook))|(?P<external>pantalla externa|monitor externo)"
+    r"|(?P<main>pantalla principal|monitor principal)"
+    r"|(?P<cursor>pantalla (?:donde est[aá]|del) (?:el )?(?:cursor|mouse|rat[oó]n)))$",
+    re.IGNORECASE,
+)
+
+
 def _match_look_at_screen(text: str) -> Optional[FastPath]:
+    named = _NAMED_SCREEN.fullmatch(text)
+    if named:
+        return FastPath("look_at_screen", {"screen": named.lastgroup}, _screen_reply)
     if _LOOK_AT_SCREEN_RE.match(text):
         return FastPath("look_at_screen", {}, _screen_reply)
     return None

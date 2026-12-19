@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
 import { useAppStore } from '../lib/store';
 import { VadGate } from '../lib/vad';
-import { getWakeTap, logHeard, stripWakePrefix, wakeHasTail } from '../lib/wakeTap';
+import { getWakeTap, hasWakeWord, logHeard, stripWakePrefix, wakeHasTail } from '../lib/wakeTap';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
 
@@ -38,6 +38,9 @@ interface Capture {
   filename: string;
   /// Transcript post-processing (wake-word strip for pre-rolled audio).
   clean: (text: string) => string;
+  /// Audio starts at the wake chunk, so a transcript without the wake word
+  /// means the wake was false (see wakeTap.hasWakeWord).
+  requireWake?: boolean;
   finish(): Promise<Blob>;
   discard(): void;
 }
@@ -191,7 +194,15 @@ export function useSpeech() {
         capture.filename,
         lang === 'auto' ? undefined : lang,
       );
-      const text = capture.clean(result.text || '');
+      const raw = result.text || '';
+      if (capture.requireWake && raw.trim() && !hasWakeWord(raw)) {
+        // A false wake (music): the wake chunk is in this audio, yet the
+        // transcript has no "Jarvis" — don't send the song as a command.
+        logHeard('cmd-nowake', {}, raw.slice(0, 120));
+        setState('idle');
+        return '';
+      }
+      const text = capture.clean(raw);
       console.log('[useSpeech] transcribe done', {
         ms: Date.now() - transcribeStart,
         raw: result.text,
@@ -247,6 +258,7 @@ export function useSpeech() {
           shared: true,
           filename: 'command.wav',
           clean: preRolled ? stripWakePrefix : (t) => t,
+          requireWake: preRolled,
           finish: async () => tapCapture.finish(),
           discard: () => tapCapture.discard(),
         };
@@ -296,7 +308,7 @@ export function useSpeech() {
           // ≈ 0.0006, a spoken command peaks at only 0.008-0.011.  Same
           // levels as felbot's raw mic: 0.004 minimum, ≥ 4× the floor.
           ...(tap ? { speechRms: 0.004, silenceRms: 0.002, speechOverFloor: 4, silenceOverFloor: 2.5, speechOnsetTicks: 2 } : {}),
-          ...(commandInPreRoll ? { noSpeechTimeoutMs: 2500 } : {}),
+          ...(commandInPreRoll ? { noSpeechTimeoutMs: 1440 } : {}),
         });
         let stopped = false;
         let tickCount = 0;

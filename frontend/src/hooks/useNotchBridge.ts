@@ -33,7 +33,7 @@ function runCommand(cmd: NotchCommand) {
     window.dispatchEvent(new CustomEvent(WAKE_EVENT, { detail: 'notch' }));
     return;
   }
-  if (cmd.type === 'stop') {
+  if (cmd.type === 'stop' || cmd.type === 'send') {
     // Also cuts the morning briefing, which ChatPage streams on its own.
     window.dispatchEvent(new CustomEvent(INTERRUPT_EVENT));
   }
@@ -51,10 +51,17 @@ function notchStateOf(s: AppState): NotchState {
   const last = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.content);
   const reply = replyPreview(last?.content ?? '');
   const earcons = s.settings.earcons;
+  if (s.liveStatus) return {
+    presence: 'thinking', text: s.liveStatus, reply: '', earcons: false,
+    live: { pending: s.livePending },
+  };
   if (presence === 'thinking') {
     const running = s.streamState.activeToolCalls.filter((t) => t.status === 'running');
     const tool = running[running.length - 1];
-    return { presence, text: tool ? toolLabel(tool.tool) : '', reply, earcons };
+    const step = s.streamState.phase;
+    const text = tool?.tool === 'computer_task' && step.startsWith('Mac · ')
+      ? step : tool ? toolLabel(tool.tool) : '';
+    return { presence, text, reply, earcons };
   }
   if (presence === 'speaking') {
     // The sentence being spoken, whole; the notch scrolls it if it is long.
@@ -109,7 +116,8 @@ export function useNotchBridge() {
     const push = (state: AppState) => {
       if (!emitTo) return;
       const next = notchStateOf(state);
-      const key = `${next.presence}|${next.text}|${next.reply}|${next.earcons}`;
+      if (state.liveError) next.liveError = state.liveError;
+      const key = JSON.stringify(next);
       if (key === prev) return;
       prev = key;
       emitTo(NOTCH_LABEL, NOTCH_EVENT, next).catch(() => {});

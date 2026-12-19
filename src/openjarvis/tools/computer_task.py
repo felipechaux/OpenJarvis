@@ -15,16 +15,19 @@ is NOT in ``session_guard.TRUSTED_OUTPUT_TOOLS``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
-from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools._stubs import BaseTool, ToolSpec, turn_control
 
 TOOL = "computer_task"
 MODEL = os.environ.get("OPENJARVIS_COMPUTER_MODEL", "sonnet")
@@ -33,7 +36,9 @@ MAX_TURNS = "60"
 SERVER = "jarvis-desktop"
 
 INSTRUCTIONS = """You are JARVIS's hands on the user's Mac. Finish the task \
-with the jarvis-desktop tools: take a screenshot, act, take another to check. \
+with the jarvis-desktop tools. Start with a screenshot. Every action returns \
+a fresh image. Check that image before the next step. Only request another \
+screenshot if the view is stale or unclear. Never repeat an action blindly. \
 Then reply with ONE short Spanish paragraph (no markdown) that will be read \
 aloud: the result, or exactly what you need from the user.
 
@@ -66,7 +71,9 @@ def build_command(binary: str) -> list[str]:
         binary,
         "-p",
         "--model", MODEL,
-        "--output-format", "json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--tools", "",
         "--no-session-persistence",
         "--disable-slash-commands",
         "--setting-sources", "",
@@ -78,28 +85,78 @@ def build_command(binary: str) -> list[str]:
     ]
 
 
+_STEPS = {
+    "screenshot": "Mirando la pantalla",
+    "click": "Haciendo clic",
+    "key": "Usando el teclado",
+    "type_text": "Escribiendo",
+    "scroll": "Desplazando la vista",
+    "open_app": "Abriendo la app",
+    "wait": "Esperando a la app",
+}
+
+
+def _read_result(proc, task, control) -> dict:
+    """Only expose known action labels, never screen content or typed text."""
+    proc.stdin.write(task)
+    proc.stdin.close()
+    result = None
+    for line in proc.stdout:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if item.get("type") == "result":
+            result = item
+        elif control and item.get("type") == "assistant":
+            for part in item["message"]["content"]:
+                if part.get("type") == "tool_use":
+                    name = part["name"].removeprefix(f"mcp__{SERVER}__")
+                    if name in _STEPS:
+                        control.progress("Mac · " + _STEPS[name])
+    proc.wait()
+    if result is None:
+        raise RuntimeError("Claude CLI terminó sin confirmar el resultado.")
+    return result
+
+
 def run_task(task: str) -> str:
     from openjarvis.engine.claude_cli import ClaudeCLIEngine, _resolve_claude_bin
 
+    control = turn_control.get()
+    if control and control.cancelled.is_set():
+        raise RuntimeError("Tarea cancelada.")
     binary = _resolve_claude_bin()
     if not binary:
         raise RuntimeError("Claude Code CLI not found")
-    proc = subprocess.run(
+    # A private process group lets Stop end this CLI and its mouse/keyboard
+    # server together, leaving unrelated Claude sessions alone.
+    with subprocess.Popen(
         build_command(binary),
-        input=task,  # stdin: --allowedTools would swallow a prompt argument
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
-        timeout=TIMEOUT_S,
+        start_new_session=True,
         env=ClaudeCLIEngine._child_env(),
         cwd=tempfile.gettempdir(),
-    )
-    try:
-        data = json.loads(proc.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
-            f"Claude CLI failed (exit {proc.returncode}): "
-            f"{(proc.stderr or proc.stdout).strip()[:300]}"
-        ) from exc
+    ) as proc, concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
+        deadline = time.monotonic() + TIMEOUT_S
+        future = reader.submit(_read_result, proc, task, control)
+        try:
+            while not future.done():
+                if control and control.cancelled.is_set():
+                    raise RuntimeError("Tarea cancelada.")
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(proc.args, TIMEOUT_S)
+                concurrent.futures.wait([future], timeout=0.1)
+            data = future.result()
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
     text = (data.get("result") or "").strip()
     if data.get("is_error"):
         raise RuntimeError(f"Claude CLI error: {text or data.get('subtype')}")
@@ -120,7 +177,9 @@ class ComputerTaskTool(BaseTool):
                 "Operate an app on the user's Mac by seeing the screen and "
                 "using the mouse and keyboard, for what no other tool covers "
                 "(e.g. 'en Notas crea una lista', 'abre Calculadora y suma "
-                "esto'). Slow: takes minutes. Not for email (mac_mail), "
+                "esto'). For a visual action, call this directly: it sees the "
+                "screen itself. Do not call look_at_screen first. "
+                "Not for email (mac_mail), "
                 "folders (mac_files), the web (browser_task) or Mail, browsers "
                 "and terminals, which it is not allowed to touch. Describe the "
                 "whole task in one instruction."
@@ -143,7 +202,10 @@ class ComputerTaskTool(BaseTool):
         if not task:
             return ToolResult(tool_name=TOOL, content="Say what to do.", success=False)
         try:
-            content, ok = run_task(task) or "Task finished.", True
+            content = run_task(task)
+            ok = bool(content)
+            if not ok:
+                content = "No pude verificar el resultado en la pantalla."
         except subprocess.TimeoutExpired:
             content, ok = f"The task took over {TIMEOUT_S:.0f}s and was stopped.", False
         except (OSError, RuntimeError) as exc:

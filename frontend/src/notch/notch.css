@@ -740,3 +740,76 @@ html.notch-window #root {
   align-self: flex-start;
   margin-top: 14px;
 }
+
+.notch__live-toggle {
+  margin-left: auto;
+  width: auto;
+  padding: 0 12px;
+  border-radius: 16px;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.notch__live-toggle + .notch__expand {
+  margin-left: 0;
+}
+.notch__live-end:not(:disabled) {
+  color: #ff9b96;
+  background: rgba(255, 105, 98, 0.12);
+  border-color: rgba(255, 105, 98, 0.38);
+}
+.notch__live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: #ff726c;
+  vertical-align: 1px;
+}
+.notch__live-panel {
+  padding: 12px 3px 2px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.notch__live-panel p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.76);
+}
+.notch__live-request {
+  max-height: 132px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+.notch__live-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 12px;
+}
+.notch__live-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: 1;
+  min-height: 34px;
+  color: var(--notch-accent);
+  border: 1px solid rgba(94, 231, 255, 0.26);
+  background: rgba(94, 231, 255, 0.08);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.notch__live-actions button:nth-child(3) {
+  flex: 1.45;
+}
+.notch__live-actions button:hover {
+  background: rgba(94, 231, 255, 0.18);
+}
+.notch__live-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

@@ -166,6 +166,10 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     skip_persona = uses_agent and getattr(agent, "builds_own_persona", False)
     if not has_system and not skip_persona:
         system_text = _build_system_prompt(config)
+        if request_body.spoken_reply:
+            from openjarvis.prompt.spoken import SPOKEN_REPLY_PROMPT
+
+            system_text = f"{system_text}\n\n{SPOKEN_REPLY_PROMPT}".strip()
         if system_text:
             from openjarvis.server.models import ChatMessage as _CM
 
@@ -385,6 +389,8 @@ def _handle_agent(
 
     # Build context from prior messages
     ctx = AgentContext()
+    if req.spoken_reply:
+        ctx.metadata["spoken_reply"] = True
     if len(req.messages) > 1:
         prior = _to_messages(req.messages[:-1])
         for m in prior:

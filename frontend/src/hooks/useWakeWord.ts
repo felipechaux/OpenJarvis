@@ -101,17 +101,8 @@ async function subscribeToNativeWake(
   }
 }
 
-async function focusWindow() {
-  if (!isTauri()) return;
-  try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    const win = getCurrentWindow();
-    await win.show();
-    await win.unminimize();
-    await win.setFocus();
-  } catch {}
-}
-
+// Keep the user's app in front. The notch shows listening progress, and
+// screen commands must see the window the user was looking at when they spoke.
 export function useWakeWord(enabled: boolean) {
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -140,7 +131,6 @@ export function useWakeWord(enabled: boolean) {
         }
         console.log('[WakeWord] Detected:', data.text);
         lastWakeChunkStartedAt = startedAt;
-        await focusWindow();
         window.dispatchEvent(new CustomEvent(WAKE_EVENT, { detail: data.text }));
       }
     } catch {
@@ -233,8 +223,7 @@ export function useWakeWord(enabled: boolean) {
     let nativeUnlisten: (() => void) | null = null;
     let cancelled = false;
 
-    const onWake = async (text: string) => {
-      await focusWindow();
+    const onWake = (text: string) => {
       window.dispatchEvent(new CustomEvent(WAKE_EVENT, { detail: text }));
     };
 

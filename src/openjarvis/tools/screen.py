@@ -44,18 +44,23 @@ PROMPT = (
 )
 
 
-def _has_screen_permission() -> bool:
+def _has_screen_permission(*, request: bool = True) -> bool:
     """Screen Recording permission (without it macOS captures only the wallpaper)."""
     try:
         cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
         cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
         if cg.CGPreflightScreenCaptureAccess():
             return True
+        if not request:
+            return False
         cg.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
-        cg.CGRequestScreenCaptureAccess()  # shows the system prompt once
+        # Access can become effective during the prompt or immediately after it.
+        return bool(
+            cg.CGRequestScreenCaptureAccess() or cg.CGPreflightScreenCaptureAccess()
+        )
+    except (OSError, AttributeError):
+        logger.warning("Could not check macOS Screen Recording permission")
         return False
-    except Exception:  # noqa: BLE001 — unknown: let the capture decide
-        return True
 
 
 def capture(path: Path, which: str = "all") -> str:
@@ -149,7 +154,7 @@ class LookAtScreenTool(BaseTool):
                         "type": "string",
                         "enum": list(WHICH),
                         "description": "Which screen: 'all' (default), 'main', "
-                        "'external' (the monitor, not the laptop), or 'cursor' "
+                        "'builtin' (laptop), 'external' (monitor), or 'cursor' "
                         "(the one under the mouse). Pick one screen when the "
                         "user names it: it is captured sharper.",
                     },

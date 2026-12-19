@@ -78,6 +78,10 @@ _TOOL_TRIGGERS: dict[str, re.Pattern[str]] = {
         "computer_task": (
             r"\bapp\b|aplicaci[oó]n|programa|\bclic|click|computador|\bmac\b"
             r"|calculadora|finder|calendario|recordatorios|ajusta"
+            r"|pulsa|presiona|bot[oó]n|despl[aá]zate|scroll|haz doble|selecciona"
+            r"|ventana|teclea|campo de texto|barra de men[uú]|arrastra"
+            r"|(?:escribe|pega|dibuja|edita|crea|cambia|inserta)\b[^\n]{0,80}\ben\s+"
+            r"|\b(?:usa|maneja|controla|interact[uú]a con)\s+"
         ),
         "mac_files": (
             r"carpeta|folder|directorio|archivo|\bmueve|\bmover|escritorio"

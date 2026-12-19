@@ -74,11 +74,49 @@ def _is_spanish(text: str) -> bool:
     return (spanish_count / len(words)) >= 0.15
 
 
+def _delivery_offsets(text: str) -> tuple[int, int]:
+    """Small rate (percentage points) and pitch (Hz) changes for one phrase.
+
+    Let the neural voice handle punctuation within the phrase. Match explicit
+    cues in the reply, never guess the user's mood from an exclamation mark.
+    """
+    line = text.casefold().strip(' «»“”"')
+    if re.search(
+        r"\b(lo siento|lamento|qué pena|qué duro|eso duele|sé que duele|"
+        r"entiendo lo difícil|suena agotador|debe ser difícil|tómese su tiempo|"
+        r"estoy aquí con usted|vamos con calma|paso a paso|i'm sorry|"
+        r"i’m sorry|that sounds hard|one step at a time)\b", line
+    ):
+        return -3, -1
+    if re.match(r"[¡!]*(cuidado|atención|alerta|warning|watch out)\b", line):
+        return 3, 1
+    if re.match(
+        r"[¡!]*(felicidades|felicitaciones|enhorabuena|qué alegría|qué buena noticia|"
+        r"qué bien|qué maravilla|bien hecho|buenas noticias|se lo ganó|"
+        r"me alegra|lo logramos|lo logró|excelente|congratulations|great news|"
+        r"well done|we did it)\b", line
+    ):
+        return 6, 4
+    if line.endswith("?"):
+        return 1, 3
+    if re.match(
+        r"[¡!]*(hola|buenos días|buenas (tardes|noches)|con gusto|gracias|"
+        r"hello|good (morning|evening)|thank you)\b", line
+    ):
+        return 2, 2
+    # A quick acknowledgement is useful. Brevity alone can also signal grief.
+    if len(line.split()) <= 8 and re.match(
+        r"(listo|hecho|entendido|de acuerdo|claro|perfecto|enviado|"
+        r"luz (encendida|apagada|en)|brillo al|música en pausa|"
+        r"done|all set|got it|of course)\b", line
+    ):
+        return 4, 0
+    return 0, 0
+
+
 @TTSRegistry.register("edge_tts")
 class EdgeTTSBackend(TTSBackend):
-    """Microsoft Edge neural TTS — high-quality British voices,
-    free, offline-capable.
-    """
+    """Microsoft Edge neural voices via the online read-aloud service."""
 
     backend_id = "edge_tts"
 
@@ -116,6 +154,7 @@ class EdgeTTSBackend(TTSBackend):
         output_format: str = "mp3",
         rate: Optional[str] = None,
         pitch: Optional[str] = None,
+        conversational: bool = False,
     ) -> TTSResult:
         import edge_tts
 
@@ -123,13 +162,14 @@ class EdgeTTSBackend(TTSBackend):
         # is Spanish, fallback to a premium Spanish voice (respecting gender
         # mapping if possible).
         actual_voice = voice_id or self.default_voice
-        if actual_voice.startswith("en-") and _is_spanish(text):
+        # The conversational client pins one voice for the entire reply.
+        pinned = conversational and bool(voice_id)
+        if not pinned and actual_voice.startswith("en-") and _is_spanish(text):
             if any(n in actual_voice for n in ("Sonia", "Libby", "Aria")):
                 actual_voice = "es-ES-ElviraNeural"
             else:
                 # Latin-American dub J.A.R.V.I.S.
                 actual_voice = "es-MX-JorgeNeural"
-
 
         # Per-call prosody overrides the instance defaults (which already
         # fold in config); invalid values fall back to the instance default.
@@ -139,6 +179,14 @@ class EdgeTTSBackend(TTSBackend):
         # Fold the speed multiplier into the rate string (e.g. 1.1 → +10%)
         rate_pct = round((speed - 1.0) * 100)
         total_pct = int(base_rate.rstrip("%")) + rate_pct
+        if conversational:
+            rate_delta, pitch_delta = _delivery_offsets(text)
+            if not rate:
+                # Conversational pace is a little quicker than a briefing.
+                # Leave the slower, supportive delivery unhurried.
+                total_pct += rate_delta + (4 if rate_delta >= 0 else 0)
+            if not pitch:
+                pitch_str = f"{int(pitch_str[:-2]) + pitch_delta:+d}Hz"
         rate_str = f"+{total_pct}%" if total_pct >= 0 else f"{total_pct}%"
 
         buf = io.BytesIO()

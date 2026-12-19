@@ -83,10 +83,12 @@ def test_no_external_monitor_falls_back_to_all():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core Graphics")
-def test_capture_tiles_one_image_per_display(monkeypatch, tmp_path):
+@pytest.mark.parametrize("live_pair", [False, True])
+def test_capture_tiles_one_image_per_display(monkeypatch, tmp_path, live_pair):
     """Real Core Graphics compositing; screencapture replaced by solid PNGs."""
     import Quartz
     from Foundation import NSURL
+    from openjarvis.server import live
 
     def solid(path, w, h, rgb):
         ctx = Quartz.CGBitmapContextCreate(
@@ -96,7 +98,8 @@ def test_capture_tiles_one_image_per_display(monkeypatch, tmp_path):
         Quartz.CGContextSetRGBFillColor(ctx, *rgb, 1.0)
         Quartz.CGContextFillRect(ctx, Quartz.CGRectMake(0, 0, w, h))
         dest = Quartz.CGImageDestinationCreateWithURL(
-            NSURL.fileURLWithPath_(str(path)), "public.png", 1, None
+            NSURL.fileURLWithPath_(str(path)),
+            "public.jpeg" if live_pair else "public.png", 1, None,
         )
         image = Quartz.CGBitmapContextCreateImage(ctx)
         Quartz.CGImageDestinationAddImage(dest, image, None)
@@ -104,6 +107,7 @@ def test_capture_tiles_one_image_per_display(monkeypatch, tmp_path):
 
     def fake_screencapture(cmd, **kwargs):
         assert "-m" not in cmd
+        assert cmd[cmd.index("-t") + 1] == ("jpg" if live_pair else "png")
         first, second = cmd[-2:]  # main display first, like screencapture
         solid(first, 2940, 1912, (1, 0, 0))   # Retina laptop: red
         solid(second, 1920, 1080, (0, 0, 1))  # monitor: blue
@@ -111,7 +115,11 @@ def test_capture_tiles_one_image_per_display(monkeypatch, tmp_path):
     monkeypatch.setattr(displays, "active_displays", lambda: [LAPTOP, MONITOR])
     monkeypatch.setattr(displays.subprocess, "run", fake_screencapture)
     out = tmp_path / "screen.jpg"
-    lay = displays.capture(out, 1568)
+    if live_pair:
+        lay = live._pair_layout()
+        out.write_bytes(live._frame(lay))
+    else:
+        lay = displays.capture(out, 1568)
 
     image = displays._load(out)
     assert (Quartz.CGImageGetWidth(image), Quartz.CGImageGetHeight(image)) == (

@@ -22,12 +22,15 @@ from __future__ import annotations
 
 import difflib
 import os
+import plistlib
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -70,8 +73,8 @@ _SKIP_DIRS = {"node_modules", "build", "dist", "target", "venv", ".venv", "Pods"
 
 
 def _norm(text: str) -> str:
-    """Lowercase, strip accents-ish noise and non-alphanumerics."""
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    plain = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(c for c in plain if c.isalnum())
 
 
 def _launcher_config():
@@ -103,39 +106,93 @@ def _roots(cfg) -> List[Path]:
 def _installed_apps() -> Dict[str, Path]:
     """Map app display name → bundle path for every installed .app."""
     apps: Dict[str, Path] = {}
-    for d in _APP_DIRS:
+
+    def visit(folder: Path, depth: int) -> None:
         try:
-            for entry in d.iterdir():
-                if entry.suffix == ".app":
+            for entry in folder.iterdir():
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                if entry.suffix.lower() == ".app":
                     apps.setdefault(entry.stem, entry)
+                elif depth and not entry.is_symlink() and not entry.suffix:
+                    visit(entry, depth - 1)
         except OSError:
-            continue
+            pass
+
+    for folder in _APP_DIRS:
+        visit(folder, 2)
+    finder = Path("/System/Library/CoreServices/Finder.app")
+    if finder.is_dir():
+        apps.setdefault("Finder", finder)
     return apps
+
+
+def _plist(path: Path) -> dict:
+    try:
+        with path.open("rb") as stream:
+            data = plistlib.load(stream)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+
+
+@lru_cache(maxsize=1024)
+def _spanish_names(app: Path) -> tuple[str, ...]:
+    resources = app / "Contents/Resources"
+    table = _plist(resources / "InfoPlist.loctable")
+    names = []
+    for lang in ("es_419", "es-419", "es", "es_ES"):
+        info = table.get(lang)
+        if isinstance(info, dict):
+            names.extend(info.get(k) for k in ("CFBundleDisplayName", "CFBundleName"))
+    if not any(names):
+        info = _plist(resources / "es.lproj/InfoPlist.strings")
+        names.extend(info.get(k) for k in ("CFBundleDisplayName", "CFBundleName"))
+    return tuple(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
+_SPOKEN_APPS = {
+    "calculadora": "Calculator", "calendario": "Calendar", "notas": "Notes",
+    "reloj": "Clock", "fotos": "Photos", "musica": "Music", "mapas": "Maps",
+    "ajustes": "System Settings", "configuraciondelsistema": "System Settings",
+    "vistaprevia": "Preview", "mensajes": "Messages", "recordatorios": "Reminders",
+    "correo": "Mail", "contrasenas": "Passwords",
+    "monitordeactividad": "Activity Monitor",
+}
 
 
 def resolve_app(
     name: str, aliases: Optional[Dict[str, str]] = None
 ) -> Tuple[Optional[Path], List[str]]:
-    """Resolve a spoken app name to an installed bundle.
-
-    Returns ``(path, candidates)`` — ``path`` is None when nothing (or
-    several equally good things) matched; ``candidates`` then lists the
-    closest installed names for the agent to ask about.
-    """
-    apps = _installed_apps()
-    wanted = name.strip()
+    """Prefer configured aliases and exact names. Never launch a fuzzy guess."""
+    wanted = re.sub(r"(?i)\.app$", "", name.strip())
+    if wanted.startswith("-") or any(c in wanted for c in "/\\:\x00"):
+        return None, []
+    bare = re.sub(r"(?i)^(?:la|el|las|los|the)\s+", "", wanted)
     for spoken, real in (aliases or {}).items():
-        if _norm(spoken) == _norm(wanted):
-            wanted = real
+        if _norm(spoken) in {_norm(wanted), _norm(bare)}:
+            wanted = bare = real
             break
 
-    target = _norm(wanted)
+    target = _norm(bare)
     if not target:
         return None, []
+    apps = _installed_apps()
     by_norm = {_norm(n): n for n in apps}
-    if target in by_norm:
-        return apps[by_norm[target]], []
+    for label in (wanted, bare, _SPOKEN_APPS.get(target, "")):
+        if label and _norm(label) in by_norm:
+            return apps[by_norm[_norm(label)]], []
 
+    localized = sorted(
+        n for n, app in apps.items()
+        if any(_norm(label) == target for label in _spanish_names(app))
+    )
+    if len(localized) == 1:
+        return apps[localized[0]], []
+    if localized:
+        return None, localized[:6]
+    if len(target) < 3:
+        return None, []
     prefix = sorted(n for k, n in by_norm.items() if k.startswith(target))
     if len(prefix) == 1:
         return apps[prefix[0]], []
@@ -351,7 +408,8 @@ class OpenAppTool(BaseTool):
 
         where = f" with project {project_path}" if project_path else ""
         return ToolResult(
-            tool_name="open_app", content=f"Opened {app.stem}{where}.", success=True
+            tool_name="open_app", content=f"Opened {app.stem}{where}.", success=True,
+            metadata={"display_name": next(iter(_spanish_names(app)), app.stem)},
         )
 
 

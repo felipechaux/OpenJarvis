@@ -114,6 +114,19 @@ def is_wake(text: str) -> bool:
     return matches_wake(text) and not is_prompt_echo(text)
 
 
+def is_recited_wake(text: str) -> bool:
+    """True for one wake phrase said three or more times in a row.
+
+    On music the ``base`` verify model recites the end of
+    :data:`VERIFY_PROMPT` ("oye jarvis. oye jarvis. oye jarvis.").  A user
+    repeating themselves rarely says the exact same phrase three times
+    ("jarvis. oye jarvis. oye jarvis." was a real wake).
+    """
+    parts = [_norm(p) for p in re.split(r"[.!?]+", text)]
+    parts = [p for p in parts if p]
+    return len(parts) >= 3 and len(set(parts)) == 1 and matches_wake(parts[0])
+
+
 def is_hallucination(text: str) -> bool:
     """True for transcripts Whisper produces from silence or music."""
     lowered = text.lower()
@@ -168,5 +181,7 @@ def detect_wake(model: Any, verify_model: Any, path: str) -> tuple[bool, str]:
         verify_model, path, beam_size=5, prompt=VERIFY_PROMPT
     )
     # A transcript holding a distractor is the prompt being recited.
-    recited = any(name in confirmed for name in _VERIFY_DISTRACTORS)
+    recited = any(
+        name in confirmed for name in _VERIFY_DISTRACTORS
+    ) or is_recited_wake(confirmed)
     return is_wake(confirmed) and not recited, confirmed

@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Literal, Optional, Sequence, Tuple
 
-Which = Literal["all", "main", "external", "cursor"]
-WHICH = ("all", "main", "external", "cursor")
+Which = Literal["all", "main", "builtin", "external", "cursor"]
+WHICH = ("all", "main", "builtin", "external", "cursor")
 # Grey line between screens, in image pixels.
 GAP = 6
 
@@ -133,6 +133,8 @@ def select(displays: Sequence[Display], which: str,
     """The displays *which* asks for; all of them when none match."""
     if which == "main":
         chosen = [d for d in displays if d.main]
+    elif which == "builtin":
+        chosen = [d for d in displays if d.builtin]
     elif which == "external":
         chosen = [d for d in displays if not d.builtin]
     elif which == "cursor" and cursor is not None:
@@ -272,25 +274,39 @@ def compose(images: dict, lay: Layout, out: Path, quality: float = 0.8) -> None:
         raise OSError("could not write the screenshot")
 
 
-def capture(out: Path, max_edge: int, which: str = "all") -> Layout:
-    """Screenshot the displays *which* asks for into *out* (one JPEG)."""
+class DisplayChange(Exception):
+    """The connected displays no longer match the user's selection."""
+
+
+def capture(
+    out: Path, max_edge: int, which: str = "all", *, expected: Optional[Layout] = None,
+) -> Layout:
+    """Capture one JPEG, optionally pinning the layout for a live session."""
     displays = active_displays()
+    if expected is not None and not displays:
+        raise DisplayChange
     wanted = select(
         displays, which, cursor_position() if which == "cursor" else None
     )
     lay = layout(wanted, max_edge)
+    if expected is not None and lay != expected:
+        raise DisplayChange
     with tempfile.TemporaryDirectory(prefix="jarvis-displays-") as tmp:
-        shots = [Path(tmp) / f"display{i}.png" for i in range(len(displays))]
+        # Live frames are transient. Avoid encoding full-size Retina PNGs at 1 Hz.
+        fmt = "jpg" if expected is not None else "png"
+        shots = [Path(tmp) / f"display{i}.{fmt}" for i in range(len(displays))]
         subprocess.run(
-            ["screencapture", "-x", "-t", "png", *map(str, shots)],
-            check=True, capture_output=True, timeout=20,
+            ["/usr/sbin/screencapture", "-x", "-t", fmt, *map(str, shots)],
+            check=True, capture_output=True, timeout=4 if expected else 20,
         )
+        if expected is not None and displays != active_displays():
+            raise DisplayChange
         images = _pair(displays, [_load(p) for p in shots if p.exists()])
         compose(images, lay, out)
     return lay
 
 
 __all__ = [
-    "Display", "Layout", "Tile", "WHICH", "active_displays", "capture",
+    "Display", "DisplayChange", "Layout", "Tile", "WHICH", "active_displays", "capture",
     "compose", "layout", "select",
 ]

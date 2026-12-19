@@ -52,8 +52,6 @@ BLOCKED_APP_NAMES = {
     "microsoft edge", "terminal", "iterm", "warp", "keychain access", "passwords",
     "1password", "system settings",
 }
-# Launchers and app switching reach blocked apps without clicking them.
-BLOCKED_COMBOS = {"cmd+space", "ctrl+space", "cmd+tab", "cmd+shift+tab"}
 
 KEY_CODES = {
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
@@ -130,8 +128,16 @@ def _to_screen(x: float, y: float) -> tuple[float, float]:
     return _layout().to_screen(x, y)
 
 
-def screenshot() -> Dict[str, Any]:
+# One MCP process per task. Only use coordinates from the last image
+# actually returned to that agent, even when displays are reconfigured.
+_last_layout: Optional[displays.Layout] = None
+
+
+def screenshot() -> list[Dict[str, Any]]:
+    global _last_layout
     import Quartz
+
+    _last_layout = None
 
     if not Quartz.CGPreflightScreenCaptureAccess():
         raise ActionRefused(
@@ -142,6 +148,7 @@ def screenshot() -> Dict[str, Any]:
         path = Path(tmp) / "screen.jpg"
         lay = displays.capture(path, MAX_IMAGE_SIDE)
         data = base64.b64encode(path.read_bytes()).decode()
+    _last_layout = lay
     return [
         {"type": "image", "data": data, "mimeType": "image/jpeg"},
         {"type": "text", "text": lay.describe()},
@@ -152,7 +159,9 @@ def click(x: float, y: float, button: str = "left", double: bool = False) -> str
     import Quartz
 
     _require_input_permission()
-    sx, sy = _to_screen(x, y)
+    if _last_layout is None or _layout() != _last_layout:
+        raise ActionRefused("Screen layout changed. Take a fresh screenshot first.")
+    sx, sy = _last_layout.to_screen(x, y)
     _check_target(_bundle_at(sx, sy))
     right = button == "right"
     down = Quartz.kCGEventRightMouseDown if right else Quartz.kCGEventLeftMouseDown
@@ -172,12 +181,18 @@ def type_text(text: str) -> str:
     import Quartz
 
     _require_input_permission()
-    _check_target(_front_bundle())
+    target = _front_bundle()
+    if not target:
+        raise ActionRefused("No focused app. Take another screenshot.")
+    _check_target(target)
     for start in range(0, len(text), 20):
+        if _front_bundle() != target:
+            raise ActionRefused("Focus changed. Stopped typing. Verify before continuing.")
         chunk = text[start : start + 20]
+        units = len(chunk.encode("utf-16-le")) // 2
         for pressed in (True, False):
             event = Quartz.CGEventCreateKeyboardEvent(None, 0, pressed)
-            Quartz.CGEventKeyboardSetUnicodeString(event, len(chunk), chunk)
+            Quartz.CGEventKeyboardSetUnicodeString(event, units, chunk)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
     return f"Typed {len(text)} characters."
 
@@ -185,14 +200,17 @@ def type_text(text: str) -> str:
 def parse_combo(combo: str) -> tuple[int, int]:
     """``'cmd+shift+n'`` to ``(key code, modifier flags)``."""
     normalized = combo.strip().lower().replace(" ", "")
-    if normalized in BLOCKED_COMBOS:
-        raise ActionRefused(f"Refused: {combo} can reach apps that are off limits.")
     *mods, key = normalized.split("+")
     if key not in KEY_CODES or any(m not in MODIFIERS for m in mods):
         raise ValueError(f"Unknown key combination '{combo}'.")
     flags = 0
     for mod in mods:
         flags |= MODIFIERS[mod]
+    # Check flags so aliases and modifier order cannot change the rule.
+    if (key == "tab" and flags & MODIFIERS["cmd"]) or (
+        key == "space" and flags & (MODIFIERS["cmd"] | MODIFIERS["ctrl"])
+    ):
+        raise ActionRefused(f"Refused: {combo} can reach apps that are off limits.")
     return KEY_CODES[key], flags
 
 
@@ -227,8 +245,17 @@ def open_app(name: str) -> str:
         raise ValueError("Say which app.")
     if cleaned.lower().removesuffix(".app") in BLOCKED_APP_NAMES:
         raise ActionRefused(f"Refused: {cleaned} is off limits for computer control.")
+    from openjarvis.tools.launcher import _launcher_config, _plist, resolve_app
+
+    app, candidates = resolve_app(cleaned, _launcher_config().app_aliases)
+    if not app:
+        raise ValueError(f"Unknown or ambiguous app: {cleaned}. {', '.join(candidates)}")
+    bundle = _plist(app / "Contents/Info.plist").get("CFBundleIdentifier")
+    if (not bundle or bundle in BLOCKED_BUNDLES
+            or app.stem.casefold() in BLOCKED_APP_NAMES):
+        raise ActionRefused(f"Refused: {cleaned} is off limits for computer control.")
     proc = subprocess.run(
-        ["open", "-a", cleaned], capture_output=True, text=True, timeout=15
+        ["open", "-a", str(app)], capture_output=True, text=True, timeout=15
     )
     if proc.returncode != 0:
         raise ValueError(f"Could not open '{cleaned}'.")
@@ -313,7 +340,20 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     except subprocess.SubprocessError as exc:
         return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
-    return {"content": [{"type": "text", "text": text}]}
+    # Include feedback with the action, saving a complete model round trip.
+    # A capture failure does not mean the action failed: retrying a click or
+    # typed text could apply it twice.
+    result = [{"type": "text", "text": text}]
+    try:
+        if name != "wait":
+            time.sleep(0.35 if name == "open_app" else 0.12)
+        result.extend(screenshot())
+    except (ActionRefused, ValueError, OSError, subprocess.SubprocessError) as exc:
+        result.append({
+            "type": "text",
+            "text": f"Action sent. Could not verify: {exc}. Do not repeat it.",
+        })
+    return {"content": result}
 
 
 def handle(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
